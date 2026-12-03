@@ -22,6 +22,23 @@ Para compilar com Clang da mesma distribuição, use `clang++.exe` no lugar de `
 
 O CTest inclui testes do núcleo. Com Python 3.9 ou superior no Windows, também executa o servidor em stdio contra um ETL gerado no próprio teste, sem privilégios administrativos. O parser do MCP usa o header `nlohmann/json` 3.12.0 com licença MIT. A biblioteca é a mesma do `catalog.ini` do `init_my_cpp_proj`, que fixa a versão 3.11.3. O header incluído neste repositório foi verificado pelo SHA-256 da [publicação upstream](https://github.com/nlohmann/json/releases/tag/v3.12.0), e a compilação funciona offline.
 
+## Gerar o ZIP portátil para Windows
+
+O perfil recomendado usa GCC em Release com o `-O3` padrão do CMake e linkagem estática dos runtimes do MinGW-w64. O ZIP leva o executável da CLI e do MCP stdio, o guia MCP e as licenças de terceiros. O executável usa as DLLs do Windows para ETW e símbolos e roda sem colocar o MinGW no `PATH`. O CPack publica o ZIP e seu SHA-256.
+
+```powershell
+$toolchain = 'C:/mingw64_msvcrt_posix/bin'
+$env:Path = "$toolchain;$env:Path"
+cmake -S . -B build/windows-release -G Ninja "-DCMAKE_CXX_COMPILER=$toolchain/g++.exe" -DCMAKE_BUILD_TYPE=Release -DETL2MD_MINGW_STATIC_RUNTIME=ON
+cmake --build build/windows-release
+ctest --test-dir build/windows-release --output-on-failure
+cpack --config build/windows-release/CPackConfig.cmake -C Release -B build/windows-release/dist
+```
+
+Para usar LTO, acrescente `-DETL2MD_RELEASE_IPO=ON` à configuração. Com GCC no Windows, defina `$env:MAKE = "$toolchain/mingw32-make.exe"` antes de compilar para selecionar o GNU Make usado pelo LTO paralelo. Para ThinLTO com Clang, use CMake 3.24 ou superior, selecione `clang++.exe` em uma pasta de build separada e passe `"-DCMAKE_CXX_FLAGS=-fuse-ld=lld -Qunused-arguments"`. Para comparar `-O2`, passe `"-DCMAKE_CXX_FLAGS_RELEASE=-O2 -DNDEBUG"`. [Medições locais](docs/validation.md#compilação-e-empacotamento-windows)
+
+O workflow [Windows x64](.github/workflows/windows-build.yml) usa llvmup para instalar WinLibs GCC com UCRT e roda o CTest antes de empacotar. O ZIP e o SHA-256 ficam em **Artifacts** na execução. Em uma execução de tag, o workflow também anexa os arquivos à release já associada. A publicação de uma release dispara uma execução para a tag, inclusive quando a release é criada depois do primeiro build.
+
 ## Consultar e exportar
 
 ```powershell

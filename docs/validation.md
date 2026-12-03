@@ -504,3 +504,22 @@ Medição local via MCP stdio, build GCC Release e capturas abertas com `storage
 | Arquivo por processo, caminho e operação, cinco primeiras linhas | 2,85 ms |
 | Mesmo recorte de arquivo, cinco maiores durações | 2,49 ms |
 | Mesmo recorte de arquivo, agrupado por caminho | 2,65 ms |
+
+## Compilação e empacotamento Windows
+
+Comparação no Windows x64 com GCC 16.2.0 e Clang 23.1.3 do MinGW-w64 MSVCRT, CMake 4.4.4 e Ninja. Os tamanhos do executável usam `strip`. As latências em milissegundos são medianas de nove execuções CLI em processos novos e de 31 consultas MCP com a captura aberta. As variantes foram intercaladas após aquecimento. A CLI abriu o ETL USB do Hantek e o índice do SimpleAllocator. O MCP incluiu a gravação do resultado e o transporte stdio. O Markdown foi conferido entre variantes, descontados os identificadores de artefato e os cursores do MCP.
+
+| Perfil | EXE (MiB) | CLI USB, 5 por duração (ms) | CLI CPU, 50 hotspots (ms) | MCP USB (ms) | MCP CPU (ms) |
+|---|---:|---:|---:|---:|---:|
+| GCC `-O3` dinâmico | 1,34 | 78,4 | 191,3 | 3,29 | 4,40 |
+| GCC `-O2` estático | 2,44 | 81,8 | 246,6 | 3,43 | 4,21 |
+| GCC `-O3` estático | 2,56 | 80,0 | 194,0 | 3,25 | 4,24 |
+| GCC `-O2` estático + LTO | 2,25 | 84,4 | 251,0 | 3,13 | 4,37 |
+| GCC `-O3` estático + LTO | 2,36 | 81,5 | 192,8 | 3,30 | 4,24 |
+| Clang `-O2` estático + ThinLTO | 2,28 | 79,8 | 187,9 | 3,25 | 4,40 |
+
+O GCC `-O3` estático reduziu em cerca de 21% o tempo da CLI para abrir o índice e consultar hotspots em relação a `-O2` estático. No GCC `-O3`, o LTO reduziu o executável em 8%, com latências próximas. O log do Ninja registrou cerca de 26 s no link com LTO e 0,5 s no link sem LTO. As diferenças nas consultas MCP com captura aberta ficaram abaixo de 0,3 ms. No GCC desta máquina, a seleção explícita do GNU Make da toolchain em `MAKE` resolveu a falha de linkagem paralela do LTO.
+
+O `objdump -p` confirmou que os perfis estáticos importam apenas `ADVAPI32.dll`, `bcrypt.dll`, `dbghelp.dll`, `KERNEL32.dll`, `msvcrt.dll` e `tdh.dll`. Os avisos de licença incluídos no ZIP vêm das versões de GCC e MinGW-w64 usadas no teste. [GCC 16.2.0](https://github.com/gcc-mirror/gcc/tree/releases/gcc-16.2.0) [MinGW-w64 14.0.0](https://github.com/mingw-w64/mingw-w64/tree/v14.0.0) [CMake IPO](https://cmake.org/cmake/help/latest/module/CheckIPOSupported.html)
+
+O ZIP gerado com GCC `-O3` e LTO ocupou 1.036.829 bytes, ante 1.117.758 bytes com GCC `-O3` sem LTO. Depois de conferir o SHA-256 e extrair o pacote com LTO, a CLI e o MCP reproduziram o mesmo resultado USB do Hantek com o `PATH` limitado aos diretórios do Windows. Os 11 testes do CTest passaram no build GCC com LTO. A integração MCP também passou com Clang e ThinLTO.

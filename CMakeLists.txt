@@ -6,6 +6,8 @@ find_package(Threads REQUIRED)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 option(ETL2MD_BUILD_BENCHMARKS "Build etl2md benchmarks" OFF)
+option(ETL2MD_MINGW_STATIC_RUNTIME "Link the MinGW runtime into etl2md.exe" OFF)
+option(ETL2MD_RELEASE_IPO "Enable interprocedural optimization for etl2md in Release" OFF)
 set(ETL2MD_CPU_TEST_TRACE "" CACHE FILEPATH "Optional classic CPU-sample ETL to compare with xperf")
 set(ETL2MD_SCHEDULER_TEST_TRACE "" CACHE FILEPATH
     "Optional slowppt ETL for comparing scheduled intervals with xperf")
@@ -15,6 +17,18 @@ set(ETL2MD_FILE_TEST_TRACE "" CACHE FILEPATH
     "Optional Explorer jumplist ETL for comparing file requests with xperf")
 set(ETL2MD_CORECLR_TEST_SYMBOLS "" CACHE PATH
     "Optional directory with the CoreCLR 6.0.2 PE and PDB for the PerfView CPU test trace")
+
+if(ETL2MD_RELEASE_IPO)
+    if(POLICY CMP0138)
+        cmake_policy(SET CMP0138 NEW)
+    endif()
+    include(CheckIPOSupported)
+    check_ipo_supported(LANGUAGES CXX RESULT ipo_supported OUTPUT ipo_log)
+    if(NOT ipo_supported)
+        message(FATAL_ERROR "ETL2MD_RELEASE_IPO is unavailable for this toolchain:\n${ipo_log}")
+    endif()
+    set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
+endif()
 
 add_library(etl2md_core STATIC
     src/analysis/cpu.cpp
@@ -61,6 +75,13 @@ if(MINGW)
     target_link_options(etl2md PRIVATE -municode)
 endif()
 
+if(ETL2MD_MINGW_STATIC_RUNTIME)
+    if(NOT MINGW)
+        message(FATAL_ERROR "ETL2MD_MINGW_STATIC_RUNTIME requires a MinGW-w64 toolchain")
+    endif()
+    target_link_options(etl2md PRIVATE -static)
+endif()
+
 foreach(target IN ITEMS etl2md_core etl2md)
     if(MSVC)
         target_compile_options(${target} PRIVATE /W4)
@@ -68,6 +89,18 @@ foreach(target IN ITEMS etl2md_core etl2md)
         target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
     endif()
 endforeach()
+
+install(TARGETS etl2md RUNTIME DESTINATION bin)
+install(FILES docs/agent-guide.md DESTINATION docs)
+install(FILES third_party/nlohmann/LICENSE.MIT DESTINATION licenses RENAME nlohmann-json.MIT.txt)
+
+if(ETL2MD_MINGW_STATIC_RUNTIME)
+    install(DIRECTORY third_party/mingw-w64/ DESTINATION licenses)
+    set(CPACK_GENERATOR ZIP)
+    set(CPACK_PACKAGE_CHECKSUM SHA256)
+    set(CPACK_STRIP_FILES ON)
+    include(CPack)
+endif()
 
 if(ETL2MD_BUILD_BENCHMARKS)
     add_executable(etl2md_time_range_bench benchmarks/time_range.cpp)
