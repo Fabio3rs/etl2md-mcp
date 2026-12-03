@@ -83,8 +83,11 @@ def main(executable, generator):
             assert not list(spill.iterdir()), "cancelled capture left temporary storage"
 
             tool("open_capture", {"path": trace.name, "storage": "disk"}, 2)
-            capture = capture_from(receive(2))
+            opened = receive(2)
+            capture = capture_from(opened)
             assert capture == "C1", "cancelled open consumed a capture handle"
+            headers = opened["content"][0]["text"].splitlines()
+            assert "Retained event headers: 2200000" in headers, headers
             folder = next(output.iterdir())
 
             tool("export", dict(capture=capture, view="events", max_bytes=4096,

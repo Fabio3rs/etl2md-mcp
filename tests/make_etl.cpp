@@ -360,7 +360,7 @@ int wmain(int argc, wchar_t **argv) {
                              EVENT_TRACE_PRIVATE_IN_PROC |
                              EVENT_TRACE_FILE_MODE_SEQUENTIAL;
     properties.BufferSize = 64;
-    properties.MinimumBuffers = stress ? 16 : 2;
+    properties.MinimumBuffers = stress ? 32 : 2;
     properties.MaximumBuffers = stress ? 64 : 4;
     properties.LoggerNameOffset = offsetof(Properties, logger_name);
     properties.LogFileNameOffset = offsetof(Properties, log_file);
@@ -379,28 +379,40 @@ int wmain(int argc, wchar_t **argv) {
         EventUnregister(registration);
         return fail("StartTraceW", status);
     }
+    const char *operation = "EnableTraceEx2";
     status =
         EnableTraceEx2(session, &event_provider,
                        EVENT_CONTROL_CODE_ENABLE_PROVIDER, 5, 0, 0, 0, nullptr);
     if (status == ERROR_SUCCESS && typed) {
+        operation = "EventWrite (typed fixture)";
         status = write_typed_events(registration);
     } else if (status == ERROR_SUCCESS && usb) {
+        operation = "EventWrite (USB fixture)";
         status = write_usb_events(registration, iso);
     } else if (status == ERROR_SUCCESS) {
         const unsigned long count = stress ? 2'200'000 : 128;
+        constexpr unsigned long events_per_batch = 16'384;
         for (unsigned long value = 0; value < count; ++value) {
+            // Drain the private logger before the next burst can fill its pool.
+            if (stress && value != 0 && value % events_per_batch == 0) {
+                operation = "ControlTraceW (flush)";
+                status = ControlTraceW(session, name.c_str(), &properties,
+                                       EVENT_TRACE_CONTROL_FLUSH);
+                if (status != ERROR_SUCCESS) {
+                    break;
+                }
+            }
             EVENT_DESCRIPTOR event{};
             event.Id = static_cast<USHORT>(1 + value % 4);
             event.Version = 1;
             event.Level = 4;
             EVENT_DATA_DESCRIPTOR payload{};
             EventDataDescCreate(&payload, &value, sizeof(value));
+            operation = "EventWrite";
             status = EventWrite(registration, &event, 1, &payload);
             if (status != ERROR_SUCCESS) {
+                std::cerr << "Fixture event sequence: " << value << '\n';
                 break;
-            }
-            if (stress && value % 4096 == 0) {
-                Sleep(1);
             }
         }
     }
@@ -408,7 +420,7 @@ int wmain(int argc, wchar_t **argv) {
                                     EVENT_TRACE_CONTROL_STOP);
     EventUnregister(registration);
     if (status != ERROR_SUCCESS) {
-        return fail("EnableTraceEx2/EventWrite", status);
+        return fail(operation, status);
     }
-    return stop == ERROR_SUCCESS ? 0 : fail("ControlTraceW", stop);
+    return stop == ERROR_SUCCESS ? 0 : fail("ControlTraceW (stop)", stop);
 }
