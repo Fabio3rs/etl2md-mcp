@@ -1,0 +1,64 @@
+#pragma once
+
+#include "etl2md/property.hpp"
+
+#include <bit>
+#include <charconv>
+#include <cstdint>
+#include <string>
+#include <string_view>
+
+namespace etl2md {
+
+// A stable cache discriminator for the exposed representation, not
+// authentication.
+class Digest {
+  public:
+    void add(std::uint64_t value) {
+        for (unsigned shift = 0; shift < 64; shift += 8) {
+            add_byte(static_cast<unsigned char>(value >> shift));
+        }
+    }
+
+    void add(std::string_view value) {
+        add(value.size());
+        for (const char byte : value) {
+            add_byte(static_cast<unsigned char>(byte));
+        }
+    }
+
+    void add_property(const PropertyValue &value) {
+        add(value.index());
+        std::visit(
+            [&](const auto &item) {
+                using Value = std::decay_t<decltype(item)>;
+                if constexpr (std::is_same_v<Value, double>) {
+                    add(std::bit_cast<std::uint64_t>(item));
+                } else if constexpr (std::is_same_v<Value, std::string>) {
+                    add(item);
+                } else {
+                    add(static_cast<std::uint64_t>(item));
+                }
+            },
+            value);
+    }
+
+    [[nodiscard]] std::string hex() const {
+        char buffer[16];
+        const auto result =
+            std::to_chars(buffer, buffer + sizeof(buffer), value_, 16);
+        return {buffer, result.ptr};
+    }
+
+    [[nodiscard]] std::uint64_t value() const { return value_; }
+
+  private:
+    void add_byte(unsigned char byte) {
+        value_ ^= byte;
+        value_ *= 1099511628211ULL;
+    }
+
+    std::uint64_t value_{14695981039346656037ULL};
+};
+
+} // namespace etl2md

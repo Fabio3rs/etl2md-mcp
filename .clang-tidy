@@ -1,0 +1,27 @@
+---
+Checks: >-
+  -*,
+  clang-diagnostic-*,
+  clang-analyzer-*,
+  bugprone-*,
+  cppcoreguidelines-*,
+  modernize-*,
+  performance-*,
+  readability-*,
+  -modernize-use-trailing-return-type,
+  -readability-identifier-length,
+  -readability-function-cognitive-complexity,
+  -readability-convert-member-functions-to-static,
+  -readability-redundant-member-init,
+  -bugprone-easily-swappable-parameters,
+  -cppcoreguidelines-avoid-do-while
+
+WarningsAsErrors: ''
+
+HeaderFilterRegex: '(^|[/\\])(include|src|tests|benchmarks|tools|qml|ui)[/\\].*'
+ExcludeHeaderFilterRegex: '(^|[/\\])(vendor|build[^/\\]*)[/\\].*'
+
+SystemHeaders: false
+FormatStyle: file
+
+...
