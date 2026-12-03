@@ -1,25 +1,27 @@
 ---
+InheritParentConfig: false
+
+# Keep the default scan focused on defects and performance regressions.
+# ETW/TDH code uses Windows structs, numeric IDs and raw buffers by design.
 Checks: >-
   -*,
   clang-diagnostic-*,
   clang-analyzer-*,
   bugprone-*,
-  cppcoreguidelines-*,
-  modernize-*,
   performance-*,
-  readability-*,
-  -modernize-use-trailing-return-type,
-  -readability-identifier-length,
-  -readability-function-cognitive-complexity,
-  -readability-convert-member-functions-to-static,
-  -readability-redundant-member-init,
-  -bugprone-easily-swappable-parameters,
-  -cppcoreguidelines-avoid-do-while
+  cppcoreguidelines-pro-type-member-init,
+  cppcoreguidelines-slicing,
+  cppcoreguidelines-virtual-class-destructor,
+  modernize-use-nullptr,
+  modernize-use-override,
+  readability-container-size-empty,
+  readability-misleading-indentation,
+  -bugprone-easily-swappable-parameters
 
 WarningsAsErrors: ''
 
-HeaderFilterRegex: '(^|[/\\])(include|src|tests|benchmarks|tools|qml|ui)[/\\].*'
-ExcludeHeaderFilterRegex: '(^|[/\\])(vendor|build[^/\\]*)[/\\].*'
+HeaderFilterRegex: '(^|[/\\])(include|src|tests|benchmarks)[/\\]'
+ExcludeHeaderFilterRegex: '(^|[/\\])(third_party|vendor|build([._-][^/\\]*)?)[/\\]'
 
 SystemHeaders: false
 FormatStyle: file
