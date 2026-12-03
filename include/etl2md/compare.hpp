@@ -16,6 +16,7 @@ struct CompareSpec {
     std::size_t limit{50};
     std::size_t max_bytes{8192};
     std::string cursor;
+    std::optional<std::size_t> max_tokens{};
 };
 
 [[nodiscard]] Result<MarkdownPage>

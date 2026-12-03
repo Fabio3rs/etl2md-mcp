@@ -109,8 +109,9 @@ Result<std::size_t> page_offset(std::string_view cursor,
     }
     cursor.remove_prefix(prefix.size());
     std::size_t offset = 0;
-    const auto *end = cursor.data() + cursor.size();
-    const auto parsed = std::from_chars(cursor.data(), end, offset);
+    const auto *first = cursor.data();
+    const auto *end = first + cursor.size();
+    const auto parsed = std::from_chars(first, end, offset);
     if (parsed.ec != std::errc{} || parsed.ptr != end || offset == 0) {
         return std::unexpected("INVALID_CURSOR: invalid position");
     }
@@ -737,7 +738,7 @@ namespace {
 
 constexpr std::size_t bits_per_word = 64;
 constexpr std::size_t words_per_block = 64;
-constexpr std::size_t max_cached_candidates = 16U * 1024U * 1024U;
+constexpr std::size_t max_cached_candidates = 16uz * 1024 * 1024;
 
 void append_event_page(const EventCandidates &candidates,
                        std::span<const std::uint64_t> masks,
@@ -797,9 +798,10 @@ Result<QueryResult> QueryExecution::run(const CaptureSnapshot &capture,
             "INVALID_FILTER: expected a valid view and [from_ns, to_ns) range");
     }
     if (spec.limit == 0 || spec.limit > 500 || spec.max_bytes == 0 ||
-        spec.max_bytes > 64 * 1024) {
-        return std::unexpected(
-            "INVALID_BUDGET: limit 1..500, max_bytes 1..65536");
+        spec.max_bytes > max_page_bytes || spec.max_tokens == 0 ||
+        spec.max_tokens > max_page_tokens) {
+        return std::unexpected("INVALID_BUDGET: limit 1..500, max_bytes "
+                               "1..65536, max_tokens 1..8000");
     }
     const auto valid_field = [](std::string_view field) {
         return !field.empty() && field.size() <= 512 &&
@@ -1123,8 +1125,11 @@ Result<QueryResult> QueryExecution::run(const CaptureSnapshot &capture,
                 if (*offset < result.matched_items) {
                     const auto count =
                         std::min(spec.limit, result.matched_items - *offset);
-                    const auto page = first + *offset;
-                    result.items.insert(result.items.end(), page, page + count);
+                    // Both values are bounded by last - first for this range.
+                    using Difference = std::iter_difference_t<decltype(first)>;
+                    const auto page = first + static_cast<Difference>(*offset);
+                    result.items.insert(result.items.end(), page,
+                                        page + static_cast<Difference>(count));
                 }
                 return complete();
             }

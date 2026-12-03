@@ -576,10 +576,9 @@ class Stage {
     explicit Stage(const fs::path &parent) {
         std::random_device random;
         for (int attempt = 0; attempt < 8; ++attempt) {
-            const auto candidate =
-                parent / ("etl2md-index-" + std::to_string(random()));
-            if (fs::create_directory(candidate)) {
-                directory = candidate;
+            directory = parent / ("etl2md-index-" + std::to_string(random()));
+            temporary = directory / "capture.tmp";
+            if (fs::create_directory(directory)) {
                 return;
             }
         }
@@ -588,16 +587,17 @@ class Stage {
     }
     ~Stage() {
         std::error_code ignored;
-        fs::remove(file(), ignored);
+        fs::remove(temporary, ignored);
         fs::remove(directory, ignored);
     }
     Stage(const Stage &) = delete;
     Stage &operator=(const Stage &) = delete;
 
-    fs::path file() const { return directory / "capture.tmp"; }
+    const fs::path &file() const noexcept { return temporary; }
 
   private:
     fs::path directory;
+    fs::path temporary;
 };
 
 } // namespace
@@ -617,7 +617,7 @@ Result<void> index_etl(const fs::path &source, const fs::path &destination,
         require(fingerprint(source, stop) == checksum,
                 "INPUT_CHANGED: ETL fingerprint changed during indexing");
         Stage stage(fs::canonical(target.parent_path()));
-        const auto temporary = stage.file();
+        const auto &temporary = stage.file();
         {
             Writer writer(temporary, stop);
             const unsigned version = input->files.requests != 0              ? 5

@@ -38,7 +38,7 @@ O SDK oficial abriu `SimpleAllocator-dotnet6.etl` com o PDB local e localizou `S
 
 O ranking de `memset_repmovs` escolheu `E119801`, que tem a pilha `S570`. A CLI e o MCP produziram a mesma inspeção desse evento, com o caminho de artefato acrescentado na resposta MCP. A inspeção da pilha paginou dentro do orçamento aproximado de `max_tokens`. Em um segundo recorte, de **550 a 561 ms**, os **11 eventos** de quatro páginas coincidiram em ordem com a exportação, sem duplicatas. O cliente conferiu os arquivos publicados com as respostas.
 
-Com `max_tokens=350`, a página de pilha coube em **1.347 dos 1.400 bytes** permitidos pela aproximação, e o tokenizer `o200k_base` contou **581 tokens** no Markdown. O schema MCP descreve a aproximação em `query` e `inspect`. Com essa mudança, `tools/list` passou a retornar **6.120 bytes** no stdio, e a lista de ferramentas passou a ter **1.654 tokens** com o mesmo tokenizer do benchmark abaixo.
+Na versão que convertia `max_tokens` em quatro bytes por token, uma página de pilha solicitada com `max_tokens=350` ocupou **1.347 bytes** e **581 tokens** em `o200k_base`. A versão atual estima os tokens nas linhas efetivamente retornadas. Veja a comparação entre os dois métodos em [polimento e otimização](polishing-and-optimization.md).
 
 ### Conferência da paginação no recorte de CPU
 

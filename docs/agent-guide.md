@@ -65,6 +65,8 @@ Chame `describe` com `{"capture":"C1","view":"usb.io"}` para ver os filtros da c
 
 Leia `structuredContent.next_cursor` para continuar a mesma consulta. `matched_count` conta as linhas do resultado e `selected_operations` conta operações antes do agrupamento. Em `structuredContent.followups`, as chamadas `inspect` abrem a evidência da primeira linha. Em `file.io`, quando a thread e as amostras estão disponíveis, há também uma consulta `cpu.hotspots` para a janela da escrita ou leitura. O Markdown com os dados consultados continua disponível em `content[0].text` e no artefato.
 
+Passe `max_tokens` em `query`, `inspect` ou `compare` para limitar a estimativa do Markdown completo. Use `max_bytes` quando precisar de um teto rígido em bytes. Se receber `BUDGET_EXCEEDED`, aumente o orçamento e repita o pedido com o mesmo cursor. A estimativa se refere a `content[0].text`. Conte os schemas, `structuredContent` e demais metadados à parte ao planejar o contexto do cliente.
+
 `Iso packets` e `Iso packet errors` mostram os totais informados pelo URB isócrono. Uma conclusão pode ter erros em pacotes individuais e código de sucesso no URB. Consulte os dois níveis de status ao investigar a transferência.
 
 Use `describe` para descobrir quais métricas de `timeline` têm evidência na captura. Envie `options.metric` e, para controlar a resolução, `options.bucket_ns` como string decimal. Para abrir uma faixa, copie `Start (ns)` e `End (ns)` para `filter.from_ns` e `filter.to_ns` e use um divisor da largura original. O seguinte pedido divide uma faixa de 100 ms em dez faixas de 10 ms.

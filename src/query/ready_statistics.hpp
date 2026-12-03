@@ -21,7 +21,9 @@ struct ReadyRanks {
 };
 
 inline std::size_t ready_rank(std::size_t count, std::size_t percentile) {
-    return (count * percentile + 99) / 100 - 1;
+    constexpr std::size_t scale = 100;
+    return count / scale * percentile +
+           (count % scale * percentile + scale - 1) / scale - 1;
 }
 
 // The observations are nonempty. Rank ties use their order in the capture
@@ -30,8 +32,11 @@ inline ReadyRanks ready_ranks(std::span<ReadyObservation> observations) {
     const auto maximum = std::ranges::max_element(observations)->ns;
     auto end = observations.end();
     const auto select = [&](std::size_t percentile) {
-        const auto nth =
-            observations.begin() + ready_rank(observations.size(), percentile);
+        const auto rank = ready_rank(observations.size(), percentile);
+        // Rank is below size, and this span's iterator distance is
+        // representable.
+        using Difference = decltype(observations)::difference_type;
+        const auto nth = observations.begin() + static_cast<Difference>(rank);
         if (nth != end) {
             std::nth_element(observations.begin(), nth, end);
             end = nth;

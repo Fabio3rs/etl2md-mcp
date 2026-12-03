@@ -9,9 +9,14 @@
 namespace etl2md {
 
 template <typename T> Result<T> decimal(std::string_view text) {
+    if (text.empty()) {
+        return std::unexpected(
+            "INVALID_ARGUMENT: expected an unsigned decimal integer");
+    }
     T value{};
-    const auto *end = text.data() + text.size();
-    const auto parsed = std::from_chars(text.data(), end, value);
+    const auto *first = text.data();
+    const auto *end = first + text.size();
+    const auto parsed = std::from_chars(first, end, value);
     if (parsed.ec != std::errc{} || parsed.ptr != end) {
         return std::unexpected(
             "INVALID_ARGUMENT: expected an unsigned decimal integer");
@@ -42,8 +47,7 @@ struct ExportBundle {
 };
 Result<ExportBundle>
 export_events(const CaptureSnapshot &capture, QuerySpec spec,
-              const std::filesystem::path &directory,
-              bool headers_only = false,
+              const std::filesystem::path &directory, bool headers_only = false,
               std::string_view artifact_prefix = {},
               std::size_t total_budget = 128U * 1024U * 1024U,
               EventPageCache *cache = nullptr, std::stop_token stop = {},

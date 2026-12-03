@@ -62,8 +62,9 @@ int main(int argc, char **argv) {
     std::size_t mib = 2048;
     if (argc == 3) {
         const std::string_view raw(argv[2]);
-        const auto end = raw.data() + raw.size();
-        const auto parsed = std::from_chars(raw.data(), end, mib);
+        const auto *first = raw.data();
+        const auto *end = first + raw.size();
+        const auto parsed = std::from_chars(first, end, mib);
         if (parsed.ec != std::errc{} || parsed.ptr != end || mib < 16 ||
             mib > 2048) {
             std::cerr << "Expected a budget from 16 to 2048 MiB\n";

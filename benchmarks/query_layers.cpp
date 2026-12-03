@@ -16,8 +16,9 @@ using Nanoseconds = std::chrono::nanoseconds;
 
 template <typename T> T number(std::string_view value) {
     T result{};
-    const auto *end = value.data() + value.size();
-    const auto parsed = std::from_chars(value.data(), end, result);
+    const auto *first = value.data();
+    const auto *end = first + value.size();
+    const auto parsed = std::from_chars(first, end, result);
     if (parsed.ec != std::errc{} || parsed.ptr != end) {
         throw std::runtime_error("expected a decimal number");
     }

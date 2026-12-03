@@ -15,11 +15,12 @@
 #include <cstring>
 #include <map>
 #include <tuple>
+#include <utility>
 
 namespace etl2md {
 namespace {
 
-constexpr std::size_t max_schema_metadata = 64 * 1024;
+constexpr std::size_t max_schema_metadata = 64uz * 1024;
 constexpr std::size_t max_inline_metadata = 4096;
 constexpr std::size_t max_schema_count = 4096;
 constexpr std::size_t max_fields = 32;
@@ -39,6 +40,7 @@ constexpr unsigned boolean_output = 13; // TDH_OUTTYPE_BOOLEAN
 
 // TDH_IN_TYPE values from the SDK. Older MinGW headers omit the enum.
 enum class InputType : USHORT {
+    null = 0,
     wide_string = 1,
     narrow_string,
     i8,
@@ -104,8 +106,9 @@ std::optional<Key> schema_key(const EVENT_RECORD &record, const Event &event) {
             if (data.ExtType != schema_extension) {
                 continue;
             }
-            if (!extension.empty() || !data.DataPtr || data.DataSize == 0 ||
-                data.DataSize > max_inline_metadata) {
+            if (!extension.empty() || !data.DataPtr ||
+                !std::in_range<std::uintptr_t>(data.DataPtr) ||
+                data.DataSize == 0 || data.DataSize > max_inline_metadata) {
                 return std::nullopt;
             }
             extension.assign(reinterpret_cast<const char *>(
@@ -125,15 +128,18 @@ std::optional<std::string> utf8(std::wstring_view text) {
     if (text.empty()) {
         return std::string{};
     }
+    if (!std::in_range<int>(text.size())) {
+        return std::nullopt;
+    }
+    const auto *wide = text.data();
     const auto size = static_cast<int>(text.size());
-    const auto bytes =
-        WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text.data(), size,
-                            nullptr, 0, nullptr, nullptr);
+    const auto bytes = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide,
+                                           size, nullptr, 0, nullptr, nullptr);
     if (bytes <= 0 || static_cast<unsigned>(bytes) > max_string_bytes) {
         return std::nullopt;
     }
     std::string result(static_cast<std::size_t>(bytes), '\0');
-    if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text.data(), size,
+    if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide, size,
                             result.data(), bytes, nullptr, nullptr) != bytes) {
         return std::nullopt;
     }

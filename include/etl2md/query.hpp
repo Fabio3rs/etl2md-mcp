@@ -9,6 +9,9 @@
 
 namespace etl2md {
 
+inline constexpr std::size_t max_page_tokens = 8000;
+inline constexpr std::size_t max_page_bytes = 64uz * 1024;
+
 enum class View {
     overview,
     providers,
@@ -78,6 +81,7 @@ struct QuerySpec {
     std::optional<std::uint64_t> min_samples{};
     QuerySort sort{QuerySort::native};
     IoGroup group_by{IoGroup::none};
+    std::optional<std::size_t> max_tokens{};
 };
 
 struct ProviderRow {

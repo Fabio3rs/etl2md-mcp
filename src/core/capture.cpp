@@ -120,7 +120,8 @@ CaptureSnapshot::CaptureSnapshot(CaptureInput input, std::stop_token stop)
     for (const auto &event : events) {
         checkpoint();
         disk_candidates += DiskIndex::is_candidate(event);
-        has_usb_candidates = has_usb_candidates || UsbIndex::is_candidate(event);
+        has_usb_candidates =
+            has_usb_candidates || UsbIndex::is_candidate(event);
         if (event.time_ns == unknown_time) {
             ++unknown_;
         } else {
@@ -397,10 +398,13 @@ std::string provider_text(const ProviderId &provider) {
 }
 
 Result<ProviderId> parse_provider(std::string_view value) {
-    if (value.size() == 38 && value.front() == '{' && value.back() == '}') {
-        value = value.substr(1, 36);
+    constexpr std::size_t guid_text_size = 36;
+    constexpr std::size_t hex_digits_per_byte = 2;
+    if (value.size() == guid_text_size + 2 && value.front() == '{' &&
+        value.back() == '}') {
+        value = value.substr(1, guid_text_size);
     }
-    if (value.size() != 36) {
+    if (value.size() != guid_text_size) {
         return std::unexpected("INVALID_FILTER: expected a provider GUID");
     }
     ProviderId provider{};
@@ -413,13 +417,14 @@ Result<ProviderId> parse_provider(std::string_view value) {
             value.remove_prefix(1);
         }
         unsigned byte = 0;
-        const auto *end = value.data() + 2;
-        const auto parsed = std::from_chars(value.data(), end, byte, 16);
+        const auto *first = value.data();
+        const auto *end = first + hex_digits_per_byte;
+        const auto parsed = std::from_chars(first, end, byte, 16);
         if (parsed.ec != std::errc{} || parsed.ptr != end) {
             return std::unexpected("INVALID_FILTER: expected a provider GUID");
         }
         provider[index] = static_cast<std::uint8_t>(byte);
-        value.remove_prefix(2);
+        value.remove_prefix(hex_digits_per_byte);
     }
     return provider;
 }

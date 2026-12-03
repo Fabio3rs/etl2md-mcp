@@ -65,7 +65,7 @@ def main(executable, trace, symbols):
                 assert artifact(tool("inspect", capture=capture, id="E118150")) == cli
                 stack = html.unescape(artifact(tool("inspect", capture=capture, id="S575")))
                 assert f"| 0 | 0x7ffc3920b612 | M22125 | 0x12b612 | {function} |" in stack, stack
-                bounded = tool("inspect", capture=capture, id="S575", max_tokens=350)
+                bounded = tool("inspect", capture=capture, id="S575", max_tokens=350, max_bytes=1400)
                 artifact(bounded)
                 assert len(bounded.encode()) <= 1400 and "Next cursor:" in bounded, bounded
                 selection = dict(sample_tid=45728, from_ns="185419000", to_ns="185422000")

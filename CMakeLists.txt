@@ -43,6 +43,7 @@ add_library(etl2md_core STATIC
     src/core/open_capture.cpp
     src/core/record_store.cpp
     src/core/version.cpp
+    src/format/compare.cpp
     src/format/markdown.cpp
     src/query/calltree.cpp
     src/query/properties.cpp
@@ -103,6 +104,8 @@ if(ETL2MD_MINGW_STATIC_RUNTIME)
 endif()
 
 if(ETL2MD_BUILD_BENCHMARKS)
+    add_executable(etl2md_token_estimate_bench benchmarks/token_estimate.cpp)
+    target_compile_features(etl2md_token_estimate_bench PRIVATE cxx_std_23)
     add_executable(etl2md_time_range_bench benchmarks/time_range.cpp)
     target_link_libraries(etl2md_time_range_bench PRIVATE etl2md_core)
     if(WIN32)

@@ -90,8 +90,9 @@ int main(int argc, char **argv) {
         if (argc == 3) {
             const std::string_view value(argv[2]);
             std::uint32_t parsed{};
-            const auto end = value.data() + value.size();
-            const auto result = std::from_chars(value.data(), end, parsed);
+            const auto *first = value.data();
+            const auto *end = first + value.size();
+            const auto result = std::from_chars(first, end, parsed);
             if (result.ec != std::errc{} || result.ptr != end) {
                 throw std::runtime_error("invalid sampled TID");
             }

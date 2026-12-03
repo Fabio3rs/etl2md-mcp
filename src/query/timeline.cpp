@@ -3,6 +3,7 @@
 #include "selection.hpp"
 
 #include <algorithm>
+#include <functional>
 #include <limits>
 
 namespace etl2md {
@@ -233,10 +234,8 @@ Result<void> populate_timeline(const CaptureSnapshot &capture,
                 },
                 capture, filter, rows, result, stop);
         } else {
-            header_timeline(
-                capture.events(),
-                [](const Event &event) -> const Event & { return event; },
-                capture, filter, rows, result, stop);
+            header_timeline(capture.events(), std::identity{}, capture, filter,
+                            rows, result, stop);
         }
     } else if (metric == TimelineMetric::scheduled_ns) {
         const auto &scheduler = capture.scheduler();

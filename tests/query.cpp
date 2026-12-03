@@ -1,8 +1,12 @@
 #include "etl2md/query.hpp"
 #include "etl2md/compare.hpp"
 
+#include "../src/format/page_budget.hpp"
+#include "../src/query/ready_statistics.hpp"
+
 #include <algorithm>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 
 #ifdef _WIN32
@@ -12,8 +16,8 @@
 #endif
 #include <windows.h>
 
-#include <evntrace.h>
 #include <evntcons.h>
+#include <evntrace.h>
 
 #include "../src/backends/etw/tdh_decode.hpp"
 #endif
@@ -26,6 +30,28 @@ void check(bool condition, const char *message) {
     }
 }
 
+void test_token_budget() {
+    using namespace etl2md;
+    static_assert(estimate_token_units("") == 0);
+    static_assert(estimate_token_units("a") > 0);
+    static_assert(estimate_token_units("12345678901234567890") >
+                  estimate_token_units("plain ordinary words"));
+    static_assert(estimate_token_units("\xE6\xBC\xA2\xF0\x9F\x93\x88") >
+                  estimate_token_units("letters"));
+    static_assert(estimate_token_units("QqWrTyAZxPUomLqytKvGDWRtPdroJKda") >
+                  estimate_token_units("words separated by some spaces"));
+
+    PageBudget bytes(10, 100, "start");
+    check(!bytes.try_add("row", "footer"), "footer exceeded byte budget");
+    check(bytes.try_add("row", "..") && bytes.try_add(".."),
+          "exact byte budget was rejected");
+    PageBudget tokens(100, 4, "hi\n");
+    check(!tokens.try_add("123\n", "123456789"),
+          "footer exceeded token budget");
+    check(tokens.try_add("123\n", "a") && tokens.try_add("a"),
+          "token budget lost progress after a rejected row");
+}
+
 void test_query() {
     using namespace etl2md;
     const auto provider =
@@ -35,6 +61,10 @@ void test_query() {
           "provider GUID must round-trip");
     check(!parse_provider("0a2ec020-5ab3-4317-9591-fa03dce6384g"),
           "bad GUID accepted");
+    check(
+        parse_provider(std::string_view("0a2ec020-5ab3-4317-9591-fa03dce63844X")
+                           .substr(0, 36)) == provider,
+        "bounded GUID input required null termination");
     check(relative_ns(102, 100) == 200 &&
               relative_ns(99, 100) == unknown_time &&
               relative_ns(INT64_MAX, 1) == unknown_time,
@@ -768,6 +798,10 @@ void test_scheduler() {
 
 void test_ready_queue() {
     using namespace etl2md;
+    constexpr auto largest_count = std::numeric_limits<std::size_t>::max();
+    check(ready_rank(largest_count, 99) ==
+              largest_count - largest_count / 100 - 1,
+          "nearest-rank calculation overflowed");
     std::array<std::byte, 8> payload{};
     payload[0] = std::byte{11};
     payload[6] = std::byte{1};
@@ -1543,6 +1577,7 @@ void test_disk_events() {
 
 int main() {
     try {
+        test_token_budget();
         test_query();
         test_profile();
         test_lifetimes();

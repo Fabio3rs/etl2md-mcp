@@ -159,7 +159,7 @@ def main(executable, generator):
             tools = {entry["name"]: entry for entry in request("tools/list", {})["tools"]}
             assert tools.keys() == {"open_capture", "describe", "close_capture", "query",
                                     "export", "inspect", "compare"}, tools.keys()
-            for name in ("inspect", "query"):
+            for name in ("inspect", "query", "compare"):
                 budget = tools[name]["inputSchema"]["properties"]["max_tokens"]
                 assert "Approximate budget" in budget["description"], budget
             assert "INPUT_DENIED" in tool("open_capture", {"path": "../capture.etl"}, error=True)
@@ -204,18 +204,31 @@ def main(executable, generator):
             assert sum(int(count) for _, _, count in rows) == len(timestamps)
             for left, right, count in rows:
                 assert sum(int(left) <= time < int(right) for time in timestamps) == int(count)
-            arguments["limit"] = 7
+            no_page = set(output.rglob("*.md"))
+            assert "BUDGET_EXCEEDED" in tool("query", arguments | {"max_tokens": 1}, error=True)
+            assert "BUDGET_EXCEEDED" in tool("query", arguments | {"max_tokens": 8000,
+                                                               "max_bytes": 1}, error=True)
+            assert "expected an integer" in tool("query", arguments | {"max_tokens": 8001},
+                                                error=True)
+            assert set(output.rglob("*.md")) == no_page
+            arguments["max_tokens"] = 550
             selected = []
             while True:
                 page = tool("query", arguments)
                 verify_artifact(page)
-                selected.extend(event_ids(page))
+                ids = event_ids(page)
+                assert ids and len(selected) < len(event_ids(cli)), page
+                selected.extend(ids)
                 cursor = re.search(r"^Next cursor: (.+)$", page, re.MULTILINE)
+                if "max_bytes" in arguments:
+                    assert len(page.encode()) <= arguments["max_bytes"], page
                 if not cursor:
                     break
                 arguments["cursor"] = cursor.group(1)
+                arguments["max_tokens"] = 700 if arguments["max_tokens"] == 550 else 550
+                arguments["max_bytes"] = 1800
             assert selected == event_ids(cli), selected
-            inspected = tool("inspect", {"capture": capture, "id": selected[-1]})
+            inspected = tool("inspect", {"capture": capture, "id": selected[-1], "max_tokens": 700})
             verify_artifact(inspected)
             assert event_ids(inspected) == [selected[-1]]
             assert "EVENT_NOT_FOUND" in tool("inspect", {"capture": capture, "id": "E999"},
@@ -366,6 +379,8 @@ def main(executable, generator):
                           "baseline_work": "10", "candidate_work": "5", "limit": 1}
             compared = tool("compare", comparison)
             verify_artifact(compared)
+            assert "BUDGET_EXCEEDED" in tool("compare", comparison | {"max_tokens": 5},
+                                             error=True)
             comparison_cli = invoke(executable, "compare", typed_trace, typed_index, "--view", "overview",
                                     "--baseline-work", "10", "--candidate-work", "5",
                                     "--limit", "1").stdout.decode()
@@ -373,7 +388,7 @@ def main(executable, generator):
             assert normalize_compare(compared) == normalize_compare(comparison_cli), compared
             assert "| Timed events | 5 | 5 | 0 | 0% | equal | 0.5 | 1 | 100% |" in compared
             compare_cursor = re.search(r"^Next cursor: (.+)$", compared, re.M)[1]
-            following = tool("compare", comparison | {"cursor": compare_cursor})
+            following = tool("compare", comparison | {"cursor": compare_cursor, "max_tokens": 900})
             verify_artifact(following)
             assert "| CPU samples | N/A | N/A |" in following
             assert "INVALID_CURSOR" in tool("compare", comparison | {"baseline": candidate,

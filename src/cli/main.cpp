@@ -41,7 +41,7 @@ Result<void> query_command(std::string_view command,
     auto query = QuerySpec{};
     if (exporting) {
         query.limit = 500;
-        query.max_bytes = 64 * 1024;
+        query.max_bytes = max_page_bytes;
     } else if (command == "report" || command == "describe") {
         query.view = View::overview;
     }
@@ -200,7 +200,8 @@ Result<void> query_command(std::string_view command,
         }
     }
     if (exporting) {
-        const auto bundle = export_events(*capture, query, output, headers_only);
+        const auto bundle =
+            export_events(*capture, query, output, headers_only);
         if (!bundle) {
             return std::unexpected(bundle.error());
         }
@@ -380,7 +381,7 @@ Result<void> compare_command(std::span<const std::string> args) {
         baseline_root = common_root;
     }
     if (candidate_root.empty()) {
-        candidate_root = common_root;
+        candidate_root = std::move(common_root);
     }
     if (spec.match_symbols &&
         (baseline_root.empty() || candidate_root.empty())) {

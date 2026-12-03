@@ -332,9 +332,10 @@ Result<ComparePlan> prepare_compare(const CaptureSnapshot &baseline,
             "INVALID_ARGUMENT: workload label exceeds bounds");
     }
     if (spec.limit == 0 || spec.limit > 500 || spec.max_bytes == 0 ||
-        spec.max_bytes > 64 * 1024) {
-        return std::unexpected(
-            "INVALID_BUDGET: limit 1..500, max_bytes 1..65536");
+        spec.max_bytes > max_page_bytes || spec.max_tokens == 0 ||
+        spec.max_tokens > max_page_tokens) {
+        return std::unexpected("INVALID_BUDGET: limit 1..500, max_bytes "
+                               "1..65536, max_tokens 1..8000");
     }
     if (stop.stop_requested()) {
         return std::unexpected("CANCELLED: comparison cancelled");

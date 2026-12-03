@@ -23,10 +23,10 @@ namespace {
 namespace fs = std::filesystem;
 using Json = nlohmann::json;
 constexpr std::string_view protocol_version = "2025-11-25";
-constexpr std::size_t max_request_bytes = 64 * 1024;
+constexpr std::size_t max_request_bytes = 64uz * 1024;
 constexpr std::size_t max_open_captures = 2;
 constexpr std::size_t max_pages = 1024;
-constexpr std::size_t max_artifact_bytes = 128U * 1024U * 1024U;
+constexpr std::size_t max_artifact_bytes = 128uz * 1024 * 1024;
 
 Json integer(std::uint64_t maximum, std::uint64_t minimum = 0) {
     return {{"type", "integer"}, {"minimum", minimum}, {"maximum", maximum}};
@@ -55,9 +55,10 @@ const Json &tools() {
         integer(std::numeric_limits<std::uint16_t>::max());
     static const auto byte = integer(255);
     static const auto token_budget = [] {
-        auto value = integer(8000, 1);
+        auto value = integer(max_page_tokens, 1);
         value["description"] =
-            "Approximate budget of four Markdown bytes per requested token.";
+            "Approximate budget for the returned Markdown, separate from "
+            "max_bytes and MCP metadata.";
         return value;
     }();
     static const Json field = {
@@ -143,7 +144,7 @@ const Json &tools() {
                      {"fields", fields},
                      {"cursor", string},
                      {"limit", integer(500, 1)},
-                     {"max_bytes", integer(65536, 1)},
+                     {"max_bytes", integer(max_page_bytes, 1)},
                      {"max_tokens", token_budget}},
                     {"capture", "id"})),
         tool(
@@ -171,7 +172,7 @@ const Json &tools() {
                  {"fields", fields},
                  {"limit", integer(500, 1)},
                  {"max_depth", integer(64, 1)},
-                 {"max_bytes", integer(65536, 1)},
+                 {"max_bytes", integer(max_page_bytes, 1)},
                  {"max_tokens", token_budget},
                  {"cursor", string}},
                 {"capture", "view"})),
@@ -183,7 +184,7 @@ const Json &tools() {
                      {"filter", filter},
                      {"fields", fields},
                      {"headers_only", {{"type", "boolean"}}},
-                     {"max_bytes", integer(65536, 1)}},
+                     {"max_bytes", integer(max_page_bytes, 1)}},
                     {"capture", "view"})),
         tool("close_capture",
              "Close a capture and free its in-memory snapshot.", capture_only),
@@ -204,7 +205,7 @@ const Json &tools() {
                      {"match",
                       {{"type", "string"}, {"enum", {"build-rva", "symbol"}}}},
                      {"limit", integer(500, 1)},
-                     {"max_bytes", integer(65536, 1)},
+                     {"max_bytes", integer(max_page_bytes, 1)},
                      {"max_tokens", token_budget},
                      {"cursor", string}},
                     {"baseline", "candidate", "view"})),
@@ -273,9 +274,12 @@ void validate(const Json &value, const Json &spec) {
     }
 }
 
-Json tool_result(std::string_view text, bool error = false) {
-    return {{"content", Json::array({{{"type", "text"}, {"text", text}}})},
-            {"isError", error}};
+Json tool_result(std::string text, bool error = false) {
+    Json result = {{"isError", error}, {"content", Json::array()}};
+    auto &block = result["content"].emplace_back();
+    block["type"] = "text";
+    block["text"] = std::move(text);
+    return result;
 }
 
 Json rpc_error(const Json &id, int code, std::string_view message) {
@@ -319,7 +323,7 @@ Result<fs::path> resolve_input(const fs::path &root,
         return std::unexpected("INPUT_DENIED: invalid local path");
     }
     std::error_code ec;
-    const auto path = fs::canonical(root / requested, ec);
+    auto path = fs::canonical(root / requested, ec);
     if (ec || !normal_path(path) || !inside(root, path) ||
         !fs::is_regular_file(path, ec)) {
         return std::unexpected("INPUT_DENIED: capture must be a regular file "
@@ -535,10 +539,14 @@ class Session {
             return nullptr;
         }
         const auto result = [&](Json value) -> Json {
-            return {
-                {"jsonrpc", "2.0"}, {"id", id}, {"result", std::move(value)}};
+            Json envelope = {{"jsonrpc", "2.0"}, {"id", id}};
+            envelope["result"] = std::move(value);
+            return envelope;
         };
-        const auto params = message.value("params", Json::object());
+        static const auto empty_object = Json::object();
+        const auto params_it = message.find("params");
+        const auto &params =
+            params_it == message.end() ? empty_object : *params_it;
         if (!params.is_object()) {
             return rpc_error(id, -32602, "Invalid params");
         }
@@ -575,16 +583,19 @@ class Session {
             if (entry == tools().end()) {
                 return rpc_error(id, -32602, "Unknown tool");
             }
-            const auto args = params.value("arguments", Json::object());
+            const auto arguments = params.find("arguments");
+            const auto &args =
+                arguments == params.end() ? empty_object : *arguments;
             try {
                 validate(args, entry->at("inputSchema"));
                 Json structured;
                 auto response = call(name.get_ref<const std::string &>(), args,
                                      request, structured);
                 if (!response) {
-                    return result(tool_result(response.error(), true));
+                    return result(
+                        tool_result(std::move(response.error()), true));
                 }
-                auto payload = tool_result(*response);
+                auto payload = tool_result(std::move(*response));
                 if (!structured.is_null()) {
                     payload["structuredContent"] = std::move(structured);
                 }
@@ -810,7 +821,7 @@ class Session {
             spec.fields = args.at("fields").get<std::vector<std::string>>();
         }
         if (name == "export") {
-            spec.max_bytes = 64 * 1024;
+            spec.max_bytes = max_page_bytes;
             spec.limit = 500;
         }
         if (name == "inspect") {
@@ -886,9 +897,7 @@ class Session {
         }
         spec.max_bytes = args.value("max_bytes", spec.max_bytes);
         if (args.contains("max_tokens")) {
-            const auto approximate =
-                4 * args.at("max_tokens").get<std::size_t>();
-            spec.max_bytes = std::min(spec.max_bytes, approximate);
+            spec.max_tokens = args.at("max_tokens").get<std::size_t>();
         }
         const auto session_cursor = handle + "." + artifacts_.folder + ":";
         spec.cursor = args.value("cursor", std::string{});
@@ -916,11 +925,10 @@ class Session {
                 return std::unexpected(
                     "OUTPUT_WRITE_FAILED: artifact destination changed");
             }
-            auto bundle =
-                export_events(snapshot, spec, destination,
-                              args.value("headers_only", false), relative,
-                              max_artifact_bytes - artifacts_.bytes, &pages,
-                              stop, [&] { return request.commit(); });
+            auto bundle = export_events(
+                snapshot, spec, destination, args.value("headers_only", false),
+                relative, max_artifact_bytes - artifacts_.bytes, &pages, stop,
+                [&] { return request.commit(); });
             if (!bundle) {
                 return std::unexpected(std::move(bundle.error()));
             }
@@ -1025,8 +1033,7 @@ class Session {
         spec.limit = args.value("limit", spec.limit);
         spec.max_bytes = args.value("max_bytes", spec.max_bytes);
         if (args.contains("max_tokens")) {
-            spec.max_bytes = std::min(
-                spec.max_bytes, 4 * args.at("max_tokens").get<std::size_t>());
+            spec.max_tokens = args.at("max_tokens").get<std::size_t>();
         }
         if (args.contains("filter")) {
             if (const auto parsed =

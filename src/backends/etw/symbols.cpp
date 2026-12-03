@@ -15,13 +15,14 @@
 #include <fstream>
 #include <mutex>
 #include <set>
+#include <utility>
 
 namespace etl2md {
 namespace {
 
 namespace fs = std::filesystem;
 constexpr std::size_t max_addresses = 32'768;
-constexpr std::size_t max_symbol_bytes = 8U * 1024U * 1024U;
+constexpr std::size_t max_symbol_bytes = 8uz * 1024 * 1024;
 constexpr std::size_t max_name = 512;
 constexpr DWORD64 symbol_base = 0x10000000;
 std::mutex dbghelp_mutex;
@@ -62,7 +63,7 @@ fs::path file_in(const fs::path &root, const fs::path &name) {
     if (!plain_path(candidate)) {
         return {};
     }
-    const auto file = fs::canonical(candidate, error);
+    auto file = fs::canonical(candidate, error);
     if (error || file.parent_path() != root ||
         !fs::is_regular_file(file, error)) {
         return {};
@@ -119,7 +120,7 @@ fs::path verified_pdb(const fs::path &root, const ImageRecord &image) {
         return {};
     }
     const auto end = std::ranges::find(executable.pdbfile, L'\0');
-    const auto pdb = file_in(root, leaf(fs::path(executable.pdbfile, end)));
+    auto pdb = file_in(root, leaf(fs::path(executable.pdbfile, end)));
     SYMSRV_INDEX_INFOW info{};
     info.sizeofstruct = sizeof(info);
     if (pdb.empty() || !SymSrvGetFileIndexInfoW(pdb.c_str(), &info, 0) ||
@@ -157,15 +158,19 @@ class DbgHelpSession {
 };
 
 std::string utf8(std::wstring_view text) {
+    if (text.empty() || !std::in_range<int>(text.size())) {
+        return {};
+    }
+    const auto *wide = text.data();
     const auto length = static_cast<int>(text.size());
     const auto bytes =
-        WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text.data(), length,
+        WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide, length,
                             nullptr, 0, nullptr, nullptr);
     if (bytes <= 0) {
         return {};
     }
     std::string result(static_cast<std::size_t>(bytes), '\0');
-    if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text.data(), length,
+    if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide, length,
                             result.data(), bytes, nullptr, nullptr) != bytes) {
         return {};
     }

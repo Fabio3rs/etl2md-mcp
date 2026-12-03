@@ -21,6 +21,7 @@ struct EventTime {
 };
 
 enum class Transition : std::uint8_t {
+    unknown = 0,
     start = 1,
     end,
     rundown_start,

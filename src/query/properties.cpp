@@ -29,9 +29,13 @@ bool contains_text(std::string_view text, std::string_view needle) {
 namespace {
 
 template <typename T> std::optional<T> integer_literal(std::string_view text) {
+    if (text.empty()) {
+        return std::nullopt;
+    }
     T value{};
-    const auto end = text.data() + text.size();
-    const auto parsed = std::from_chars(text.data(), end, value);
+    const auto *first = text.data();
+    const auto *end = first + text.size();
+    const auto parsed = std::from_chars(first, end, value);
     if (parsed.ec == std::errc{} && parsed.ptr == end) {
         return value;
     }
