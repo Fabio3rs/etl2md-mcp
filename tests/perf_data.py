@@ -1285,6 +1285,12 @@ def main(exe):
                 inspected_delta = tool("inspect", **inspect_args)
                 assert "| 7 | 1000 | 2 |" in inspected_delta, inspected_delta
                 tool("close_capture", capture=delta_handle)
+                reopened_delta = tool_result("open_capture", path=delta_index.name,
+                                             storage="disk")["structuredContent"]
+                cached_delta = tool_result("describe", capture=reopened_delta["capture"],
+                                           view="timeline")["structuredContent"]
+                assert cached_delta["perf_events"] == delta_catalog["perf_events"]
+                tool("close_capture", capture=reopened_delta["capture"])
                 tool("close_capture", capture=handle)
                 opened = tool("open_capture", path=fully_running.name)
                 first_counter = re.search(r"^Capture: (C\d+)$", opened, re.M)[1]
@@ -1723,6 +1729,26 @@ def main(exe):
                 more = tool_result("query", **projection_args, cursor=meta["next_cursor"])
                 assert more["structuredContent"]["rows"][0]["metrics"]["period"] != "9007199254740993"
                 tool("close_capture", capture=handle)
+                copied_index = root / "reopen.etli"
+                copied_index.write_bytes(archive)
+                copied = tool_result("open_capture", path=copied_index.name)["structuredContent"]
+                projection_args["capture"] = copied["capture"]
+                cached_first = tool_result("query", **projection_args)["structuredContent"]
+                assert cached_first["rows"] == meta["rows"]
+                stale_cursor = request("tools/call", dict(
+                    name="query", arguments={**projection_args, "cursor": meta["next_cursor"]}))
+                assert stale_cursor["isError"] and "different handle" in stale_cursor["content"][0]["text"]
+                cached_page = tool_result("query", **projection_args, cursor=cached_first["next_cursor"])
+                assert cached_page["structuredContent"]["rows"] == more["structuredContent"]["rows"]
+                tool("close_capture", capture=copied["capture"])
+                copied_index.write_bytes(archive[:-1] + bytes([archive[-1] ^ 1]))
+                damaged = request("tools/call", dict(name="open_capture",
+                                                    arguments={"path": copied_index.name}))
+                assert damaged["isError"] and "INDEX_INVALID" in damaged["content"][0]["text"]
+                copied_index.write_bytes(delta_index.read_bytes())
+                replaced = tool_result("open_capture", path=copied_index.name)["structuredContent"]
+                assert replaced["revision"] == reopened_delta["revision"] != copied["revision"]
+                tool("close_capture", capture=replaced["capture"])
                 for source in (fd_history, fd_history_index):
                     opened = tool_result("open_capture", path=source.name)["structuredContent"]
                     descriptor = tool_result("query", capture=opened["capture"], view="file.io",

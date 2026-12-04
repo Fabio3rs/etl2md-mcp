@@ -255,6 +255,12 @@ class CaptureSnapshot {
     }
 
   private:
+    friend Result<CaptureSnapshot>
+    open_index(const std::filesystem::path &, const std::filesystem::path &,
+               std::stop_token, EventBacking);
+    CaptureSnapshot(CaptureInput input, std::stop_token stop,
+                    std::optional<std::uint64_t> *event_digest);
+
     [[nodiscard]] Result<void> load_elf_symbols(const std::filesystem::path &root,
                                                 std::stop_token stop);
     CaptureMetadata metadata_;

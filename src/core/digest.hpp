@@ -15,6 +15,9 @@ namespace etl2md {
 // authentication.
 class Digest {
   public:
+    Digest() = default;
+    explicit Digest(std::uint64_t value) : value_(value) {}
+
     void add(std::uint64_t value) {
         for (unsigned shift = 0; shift < 64; shift += 8) {
             add_byte(static_cast<unsigned char>(value >> shift));

@@ -19,6 +19,7 @@
 #include <cstring>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <stdexcept>
 #include <utility>
@@ -40,6 +41,37 @@ constexpr std::array perf_magic{'E', 'T', 'L', '2', 'M', 'D', 'I', '6'};
 constexpr std::array elf_magic{'E', 'T', 'L', '2', 'M', 'D', 'I', '7'};
 constexpr std::array perf_recording_magic{'E', 'T', 'L', '2', 'M', 'D', 'I', '8'};
 using Sha256 = std::array<std::byte, 32>;
+
+// Keys cover the whole verified index, including its format version. Entries
+// live only in this process, so a new model cannot reuse an old digest.
+class EventDigestCache {
+  public:
+    std::optional<std::uint64_t> find(const Sha256 &checksum) {
+        const std::lock_guard lock(mutex_);
+        for (const auto &entry : entries_) {
+            if (entry && entry->first == checksum) {
+                return entry->second;
+            }
+        }
+        return std::nullopt;
+    }
+
+    void remember(const Sha256 &checksum, std::uint64_t digest) {
+        const std::lock_guard lock(mutex_);
+        for (const auto &entry : entries_) {
+            if (entry && entry->first == checksum) {
+                return;
+            }
+        }
+        entries_[next_] = std::pair{checksum, digest};
+        next_ = (next_ + 1) % entries_.size();
+    }
+
+  private:
+    std::array<std::optional<std::pair<Sha256, std::uint64_t>>, 16> entries_{};
+    std::mutex mutex_;
+    std::size_t next_{};
+};
 static_assert(std::endian::native == std::endian::little);
 static_assert(sizeof(double) == sizeof(std::uint64_t) &&
               std::numeric_limits<double>::is_iec559);
@@ -278,7 +310,7 @@ class Reader {
         budget_ -= static_cast<std::size_t>(count) * element_bytes;
     }
 
-    void finish() {
+    Sha256 finish() {
         Sha256 expected{};
         require(remaining() == 0 &&
                     static_cast<bool>(
@@ -287,6 +319,7 @@ class Reader {
                     file_.peek() == std::char_traits<char>::eof() &&
                     !file_.bad() && hash_.finish() == expected,
                 "INDEX_INVALID: capture index checksum or length mismatch");
+        return expected;
     }
 
   private:
@@ -890,10 +923,18 @@ Result<CaptureSnapshot> open_index(const fs::path &path, const fs::path &source,
         CaptureInput input{};
         input.events = RecordStore<Event>(backing);
         capture(reader, input, version);
-        reader.finish();
+        const auto archive_checksum = reader.finish();
         validate(input, stop);
         cancelled(stop);
-        return CaptureSnapshot(std::move(input), stop);
+        static EventDigestCache cache;
+        auto event_digest = cache.find(archive_checksum);
+        const bool cached = event_digest.has_value();
+        auto snapshot = CaptureSnapshot(std::move(input), stop, &event_digest);
+        cancelled(stop);
+        if (!cached) {
+            cache.remember(archive_checksum, *event_digest);
+        }
+        return snapshot;
     } catch (const std::exception &error) {
         return std::unexpected(error.what());
     }

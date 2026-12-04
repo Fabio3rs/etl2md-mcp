@@ -311,10 +311,11 @@ bool selects_event(const CaptureSnapshot &capture, const Event &event,
     return !unresolved && !undecidable;
 }
 
-bool time_only(EventFilter filter) {
-    filter.from_ns.reset();
-    filter.to_ns.reset();
-    return filter == EventFilter{};
+bool time_only(const EventFilter &filter) {
+    EventFilter bounds;
+    bounds.from_ns = filter.from_ns;
+    bounds.to_ns = filter.to_ns;
+    return filter == bounds;
 }
 
 namespace {
@@ -835,7 +836,9 @@ Result<QueryResult> QueryExecution::run(const CaptureSnapshot &capture,
                                      cpu_view || filter.sample_tid ||
                                          filter.stack || filter.module ||
                                          filter.symbol, newest_first);
-    if (spec.view == View::events && !grouped && time_only(filter)) {
+    // EventCandidates already enforces the time bounds.
+    const bool selection_is_time_only = time_only(filter);
+    if (spec.view == View::events && !grouped && selection_is_time_only) {
         if (stop.stop_requested()) {
             return std::unexpected("CANCELLED: query cancelled");
         }
@@ -923,7 +926,7 @@ Result<QueryResult> QueryExecution::run(const CaptureSnapshot &capture,
         if (stop.stop_requested()) {
             return std::unexpected("CANCELLED: query cancelled");
         }
-        if (!selects_event(capture, event, filter, result)) {
+        if (!selection_is_time_only && !selects_event(capture, event, filter, result)) {
             return {};
         }
         ++result.matched_events;

@@ -82,6 +82,10 @@ CaptureSnapshot::CaptureSnapshot(CaptureMetadata metadata,
                                    {}}) {}
 
 CaptureSnapshot::CaptureSnapshot(CaptureInput input, std::stop_token stop)
+    : CaptureSnapshot(std::move(input), stop, nullptr) {}
+
+CaptureSnapshot::CaptureSnapshot(CaptureInput input, std::stop_token stop,
+                                 std::optional<std::uint64_t> *event_digest)
     : metadata_(std::move(input.metadata)), events_(std::move(input.events)),
       profile_event_indices_(events_.backing()),
       process_memory_event_indices_(events_.backing()),
@@ -165,6 +169,7 @@ CaptureSnapshot::CaptureSnapshot(CaptureInput input, std::stop_token stop)
                (event.event_id == 9 && event.source_event < futex_roles.size() &&
                 futex_roles[event.source_event] != FutexTracepoint::other);
     };
+    const bool hash_events = !event_digest || !event_digest->has_value();
     for (const auto &event : events) {
         checkpoint();
         process_memory_records += !perf && process_memory_snapshot(event);
@@ -189,30 +194,6 @@ CaptureSnapshot::CaptureSnapshot(CaptureInput input, std::stop_token stop)
             previous_time = event.time_ns;
             previous_timed_sequence = event.sequence;
         }
-        digest.add(event.sequence);
-        digest.add(event.time_ns);
-        if (perf && event.provider == ProviderId{}) {
-            // Perf records have no ETW provider. Preserve the digest of its
-            // sixteen zero bytes without stepping through them individually.
-            digest.add_zero_bytes<ProviderId{}.size()>();
-        } else {
-            digest.add({reinterpret_cast<const char *>(event.provider.data()),
-                        event.provider.size()});
-        }
-        digest.add(event.header_pid);
-        digest.add(event.header_tid);
-        digest.add(event.cpu);
-        digest.add(event.event_id);
-        digest.add(event.payload_bytes);
-        digest.add(event.version);
-        digest.add(event.opcode);
-        digest.add(event.level);
-        digest.add(event.lifecycle);
-        digest.add(static_cast<std::uint64_t>(event.profile_state));
-        if (perf) {
-            digest.add(event.source_event);
-            digest.add(event.sample_ticks);
-        }
         if (event.profile_state != ProfileState::other) {
             ++profile_candidates_;
         }
@@ -221,32 +202,70 @@ CaptureSnapshot::CaptureSnapshot(CaptureInput input, std::stop_token stop)
             if (perf_metric(event.source_event)) {
                 ++metadata_.perf_metrics[event.source_event - 1].samples;
             }
-            digest.add(event.sample.instruction_pointer);
-            digest.add(event.sample.thread_id);
-            if (!perf) {
-                digest.add(event.sample_ticks);
-            }
         }
         const auto payload_index =
             static_cast<std::size_t>(event.payload_state);
         ++payload_counts_.at(payload_index);
-        digest.add(payload_index);
+        if (hash_events) {
+            digest.add(event.sequence);
+            digest.add(event.time_ns);
+            if (perf && event.provider == ProviderId{}) {
+                // A perf record's provider consists of sixteen zero bytes.
+                digest.add_zero_bytes<ProviderId{}.size()>();
+            } else {
+                digest.add({reinterpret_cast<const char *>(event.provider.data()),
+                            event.provider.size()});
+            }
+            digest.add(event.header_pid);
+            digest.add(event.header_tid);
+            digest.add(event.cpu);
+            digest.add(event.event_id);
+            digest.add(event.payload_bytes);
+            digest.add(event.version);
+            digest.add(event.opcode);
+            digest.add(event.level);
+            digest.add(event.lifecycle);
+            digest.add(static_cast<std::uint64_t>(event.profile_state));
+            if (perf) {
+                digest.add(event.source_event);
+                digest.add(event.sample_ticks);
+            }
+            if (event.profile_state == ProfileState::decoded) {
+                digest.add(event.sample.instruction_pointer);
+                digest.add(event.sample.thread_id);
+                if (!perf) {
+                    digest.add(event.sample_ticks);
+                }
+            }
+            digest.add(payload_index);
+        }
         const bool timed_stat = perf && event.event_id == perf_stat_record_type &&
             event.time_ns != unknown_time && perf_metric(event.source_event);
-        for (const auto &property : this->properties(event)) {
-            const auto name = property_name(property);
-            if (timed_stat && name == "perf.stat.delta" &&
-                std::holds_alternative<std::uint64_t>(property.value)) {
-                ++metadata_.perf_metrics[event.source_event - 1].timed_stat_deltas;
+        if (hash_events || timed_stat) {
+            for (const auto &property : this->properties(event)) {
+                const auto name = property_name(property);
+                if (timed_stat && name == "perf.stat.delta" &&
+                    std::holds_alternative<std::uint64_t>(property.value)) {
+                    ++metadata_.perf_metrics[event.source_event - 1].timed_stat_deltas;
+                }
+                if (hash_events) {
+                    digest.add(name);
+                    digest.add_property(property.value);
+                }
             }
-            digest.add(name);
-            digest.add_property(property.value);
         }
         if (has_rss) {
             if (const auto rss = perf_rss(event)) {
                 auto &members = metadata_.perf_metrics[event.source_event - 1].rss_members;
                 members |= static_cast<std::uint8_t>(1U << static_cast<unsigned>(rss->member));
             }
+        }
+    }
+    if (event_digest) {
+        if (hash_events) {
+            *event_digest = digest.value();
+        } else {
+            digest = Digest{**event_digest};
         }
     }
     if (has_usb_candidates) {

@@ -10,7 +10,7 @@ namespace etl2md {
 [[nodiscard]] bool selects_event(const CaptureSnapshot &capture,
                                  const Event &event, const EventFilter &filter,
                                  QueryResult &result);
-[[nodiscard]] bool time_only(EventFilter filter);
+[[nodiscard]] bool time_only(const EventFilter &filter);
 using SampleVisitor = std::function<Result<void>(const Event &)>;
 [[nodiscard]] Result<QueryResult> visit_samples(const CaptureSnapshot &capture,
                                                 const EventFilter &filter,
