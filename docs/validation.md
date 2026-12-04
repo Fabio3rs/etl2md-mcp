@@ -1293,7 +1293,9 @@ perf diff --compute delta --period --sort dso,symbol "$baseline" "$candidate"
   --window independent --match symbol --weight period --symbol-root build/perf-work/elf-real
 ```
 
-O etl2md ordena pelo delta absoluto de período. O comando de referência ordena pelo delta assinado de participação. A conferência alinhou as linhas por função. O teste automatizado cobre períodos variáveis, um total que inclui amostras sem mapeamento, rejeição de evento sem período e igualdade entre CLI e MCP.
+Por padrão, o etl2md ordena pelo delta absoluto de período. O comando de referência ordena pelo delta assinado de participação. A conferência alinhou as linhas por função. O teste automatizado cobre períodos variáveis, um total que inclui amostras sem mapeamento, rejeição de evento sem período e igualdade entre CLI e MCP.
+
+Na mesma dupla, `delta:desc` priorizou `light` (**+4.008.016 ns**) e `delta:asc` priorizou `heavy` (**−4.008.016 ns**). Nos dois sentidos de ordenação por magnitude, `heavy` ficou primeiro pelo maior período observado, usado no desempate. Windows e WSL2 reproduziram os valores do `perf diff` e a mesma sequência via CLI e MCP em duas páginas de uma linha. O teste também abriu os eventos das páginas e verificou que mudar a ordem invalida o cursor.
 
 #### Builds distintos com a mesma quantidade de trabalho
 

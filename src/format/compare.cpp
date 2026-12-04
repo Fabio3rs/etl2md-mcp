@@ -413,6 +413,10 @@ Result<MarkdownPage> render_compare_markdown(const CaptureSnapshot &baseline,
     if (!append_filters(text, spec.filter)) {
         text += spec.window == CompareWindow::common ? " common window" : " independent windows";
     }
+    if (spec.sort) {
+        text += "\nSort: ";
+        text += compare_sort_name(*spec.sort);
+    }
     text += "\nWorkload: ";
     append_escaped(text, spec.workload.empty() ? "unspecified" : spec.workload);
     if (spec.baseline_work && spec.candidate_work) {

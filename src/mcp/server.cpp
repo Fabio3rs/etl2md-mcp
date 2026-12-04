@@ -267,6 +267,9 @@ const Json &tools() {
                      {"metric", compare_metric},
                      {"percentile", {{"type", "string"}, {"enum", {"p1", "p25", "p50", "p75", "p90", "p95", "p99", "p999"}},
                                      {"description", "Compare a nearest-rank percentile of duration or memory across each whole window."}}},
+                     {"sort", {{"type", "string"}, {"enum", {"delta:asc", "delta:desc",
+                                      "absolute_delta:asc", "absolute_delta:desc"}},
+                               {"description", "Hotspot order by signed or absolute change."}}},
                      {"histogram_bounds", histogram_bounds},
                      {"window", {{"type", "string"}, {"enum", {"common", "independent"}}}},
                      {"baseline_from_ns", decimal_string}, {"baseline_to_ns", decimal_string},
@@ -3060,6 +3063,13 @@ class Session {
             }
             spec.percentile = *percentile;
         }
+        if (const auto field = args.find("sort"); field != args.end()) {
+            const auto sort = parse_compare_sort(field->get_ref<const std::string &>());
+            if (!sort) {
+                return std::unexpected(sort.error());
+            }
+            spec.sort = *sort;
+        }
         if (const auto bounds = args.find("histogram_bounds"); bounds != args.end()) {
             auto parsed = parse_histogram_bounds(*bounds);
             if (!parsed) {
@@ -3175,6 +3185,9 @@ class Session {
                                                     plan->candidate_end, spec.candidate_work)}};
         if (!page->next_cursor.empty()) {
             structured["next_cursor"] = page->next_cursor;
+        }
+        if (spec.sort) {
+            structured["sort"] = compare_sort_name(*spec.sort);
         }
         if (!spec.workload.empty()) {
             structured["workload"] = spec.workload;

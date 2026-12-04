@@ -382,6 +382,15 @@ def main(executable, clang, symbolizer, objcopy, nm):
                     "baseline_percent": 50, "candidate_percent": 75, "delta_percentage_points": 25}
                 assert re.sub(r"^Artifact: .+\n", "", comparison["content"][0]["text"],
                               flags=re.M) == weighted_report
+                ordered = call("tools/call", dict(name="compare", arguments=dict(
+                    baseline=baseline, candidate=candidate, view="cpu.hotspots",
+                    weight="period", sort="delta:asc", include_rows=True)))
+                assert not ordered["isError"], ordered
+                assert ordered["structuredContent"]["sort"] == "delta:asc"
+                assert ordered["structuredContent"]["rows"][0]["delta"] == "-3"
+                assert re.sub(r"^Artifact: .+\n", "", ordered["content"][0]["text"], flags=re.M) == invoke(
+                    executable, "compare", weighted, lighter, "--view", "cpu.hotspots",
+                    "--weight", "period", "--sort", "delta:asc")
                 tool("close_capture", capture=baseline)
                 tool("close_capture", capture=candidate)
                 opened = tool("open_capture", path=blocked_index.name, symbols="local")

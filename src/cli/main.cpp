@@ -430,6 +430,12 @@ Result<void> compare_command(std::span<const std::string> args) {
                 return std::unexpected(percentile.error());
             }
             spec.percentile = *percentile;
+        } else if (option == "--sort") {
+            const auto sort = parse_compare_sort(value);
+            if (!sort) {
+                return std::unexpected(sort.error());
+            }
+            spec.sort = *sort;
         } else if (option == "--histogram-bounds") {
             auto bounds = parse_histogram_bounds(value);
             if (!bounds) {
@@ -740,6 +746,7 @@ int cli(std::span<const std::string> args) {
                "         [--from TIME --to TIME] [--baseline-work N "
                "--candidate-work N]\n"
                "         [--match build-rva|symbol] [--symbol-root DIR]\n"
+               "         [--sort delta:asc|delta:desc|absolute_delta:asc|absolute_delta:desc] (cpu.hotspots)\n"
                "         [--weight samples|period (perf cpu.hotspots)]\n"
                "       etl2md inspect CAPTURE --id E42|P12|T9|M4|S3 [--field "
                "NAME] [--request-stack true]\n"

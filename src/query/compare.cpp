@@ -236,8 +236,14 @@ CompareValue group_value(const Group *group, bool symbol, bool weight_by_period)
                  : CompareValue{0};
 }
 
+CompareDelta difference(std::uint64_t baseline, std::uint64_t candidate) {
+    return candidate < baseline ? CompareDelta{baseline - candidate, true}
+                                : CompareDelta{candidate - baseline, false};
+}
+
 void join_hotspots(ComparePlan &plan, const Hotspots &baseline,
-                   const Hotspots &candidate, bool symbol) {
+                   const Hotspots &candidate, const CompareSpec &spec) {
+    const bool symbol = spec.match_symbols;
     const auto emit = [&](const Groups::value_type &present, const Group *left,
                           const Group *right) {
         const auto &[key, anchor] = present;
@@ -275,13 +281,22 @@ void join_hotspots(ComparePlan &plan, const Hotspots &baseline,
     for (; right != candidate.groups.end(); ++right) {
         emit(*right, nullptr, &right->second);
     }
-    std::ranges::stable_sort(
-        plan.rows, std::ranges::greater{}, [](const CompareRow &row) {
-            const auto first = *row.baseline.number;
-            const auto last = *row.candidate.number;
-            const auto peak = std::max(first, last);
-            return std::pair{peak - std::min(first, last), peak};
-        });
+    const auto sort = spec.sort.value_or(CompareSort::absolute_delta_desc);
+    const bool absolute = sort == CompareSort::absolute_delta_desc || sort == CompareSort::absolute_delta_asc;
+    const bool descending = sort == CompareSort::absolute_delta_desc || sort == CompareSort::delta_desc;
+    const auto key = [absolute](const CompareRow &row) {
+        const auto delta = difference(*row.baseline.number, *row.candidate.number);
+        // Sort signed deltas exactly even when their magnitude exceeds INT64_MAX.
+        return std::pair{!absolute && !delta.negative,
+                         !absolute && delta.negative ? UINT64_MAX - delta.magnitude : delta.magnitude};
+    };
+    const auto peak = [](const CompareRow &row) { return std::max(*row.baseline.number, *row.candidate.number); };
+    std::ranges::stable_sort(plan.rows, [&](const CompareRow &left_row, const CompareRow &right_row) {
+        const auto left_key = key(left_row);
+        const auto right_key = key(right_row);
+        return left_key == right_key ? peak(left_row) > peak(right_row)
+                                     : descending ? left_key > right_key : left_key < right_key;
+    });
 }
 
 struct CounterSeries {
@@ -545,6 +560,27 @@ Result<GroupSortField> parse_compare_percentile(std::string_view name) {
     return key->field;
 }
 
+std::string_view compare_sort_name(CompareSort sort) {
+    switch (sort) {
+    case CompareSort::absolute_delta_desc: return "absolute_delta:desc";
+    case CompareSort::absolute_delta_asc: return "absolute_delta:asc";
+    case CompareSort::delta_desc: return "delta:desc";
+    case CompareSort::delta_asc: return "delta:asc";
+    }
+    return {};
+}
+
+Result<CompareSort> parse_compare_sort(std::string_view name) {
+    for (const auto sort : {CompareSort::absolute_delta_desc, CompareSort::absolute_delta_asc,
+                            CompareSort::delta_desc, CompareSort::delta_asc}) {
+        if (name == compare_sort_name(sort)) {
+            return sort;
+        }
+    }
+    return std::unexpected("INVALID_ARGUMENT: compare sort accepts delta:asc, delta:desc, "
+                           "absolute_delta:asc or absolute_delta:desc");
+}
+
 std::string_view compare_unit(const CompareRow &row, const ComparePlan &plan) {
     if (!plan.period_unit.empty()) {
         return plan.period_unit;
@@ -562,8 +598,7 @@ CompareNumbers compare_numbers(const CompareRow &row, const CompareSpec &spec,
     const auto left = row.baseline.number;
     const auto right = row.candidate.number;
     if (left && right) {
-        const bool negative = *right < *left;
-        const auto magnitude = negative ? *left - *right : *right - *left;
+        const auto [magnitude, negative] = difference(*left, *right);
         numbers.delta = CompareDelta{magnitude, negative};
         numbers.status = *left == *right ? "equal" : *left == 0 ? "new"
                          : *right == 0 ? "removed" : "changed";
@@ -649,6 +684,9 @@ Result<ComparePlan> prepare_compare(const CaptureSnapshot &baseline,
     }
     if (spec.weight_by_period && (!cpu || !perf)) {
         return std::unexpected("INVALID_ARGUMENT: period weighting requires perf cpu.hotspots");
+    }
+    if (spec.sort && (!cpu || compare_sort_name(*spec.sort).empty())) {
+        return std::unexpected("INVALID_ARGUMENT: comparison sort applies to cpu.hotspots");
     }
     if ((spec.metric && (spec.view != View::overview || timeline_metric_name(*spec.metric).empty())) ||
         (spec.window != CompareWindow::common && spec.window != CompareWindow::independent)) {
@@ -1041,6 +1079,10 @@ Result<ComparePlan> prepare_compare(const CaptureSnapshot &baseline,
     source.filter = right_filter;
     digest.add(query_cursor_prefix(candidate, source));
     digest.add(spec.match_symbols);
+    if (spec.sort && *spec.sort != CompareSort::absolute_delta_desc) {
+        digest.add("comparison-sort");
+        digest.add(compare_sort_name(*spec.sort));
+    }
     if (spec.weight_by_period) {
         digest.add("perf-period");
     }
@@ -1131,7 +1173,7 @@ Result<ComparePlan> prepare_compare(const CaptureSnapshot &baseline,
         const auto &other = same ? *left : *right;
         plan.baseline = left->coverage;
         plan.candidate = other.coverage;
-        join_hotspots(plan, *left, other, spec.match_symbols);
+        join_hotspots(plan, *left, other, spec);
     } else {
         for (const auto &entry : overview_metrics) {
             if ((spec.metric && *spec.metric != entry.metric) ||

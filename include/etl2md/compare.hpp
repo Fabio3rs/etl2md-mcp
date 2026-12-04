@@ -5,11 +5,13 @@
 namespace etl2md {
 
 enum class CompareWindow { common, independent };
+enum class CompareSort { absolute_delta_desc, absolute_delta_asc, delta_desc, delta_asc };
 
 struct CompareSpec {
     View view{View::overview};
     std::optional<TimelineMetric> metric{};
     std::optional<GroupSortField> percentile{};
+    std::optional<CompareSort> sort{};
     CompareWindow window{CompareWindow::common};
     EventFilter filter;
     std::optional<std::uint64_t> baseline_from_ns, baseline_to_ns;
@@ -41,6 +43,8 @@ struct CompareSpec {
 };
 
 [[nodiscard]] Result<GroupSortField> parse_compare_percentile(std::string_view name);
+[[nodiscard]] Result<CompareSort> parse_compare_sort(std::string_view name);
+[[nodiscard]] std::string_view compare_sort_name(CompareSort sort);
 
 [[nodiscard]] Result<MarkdownPage>
 compare_markdown(const CaptureSnapshot &baseline,

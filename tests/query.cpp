@@ -1614,6 +1614,22 @@ void test_compare() {
           "comparison pagination or removed groups changed");
     check(!compare_markdown(candidate, baseline, spec),
           "swapping comparison sides accepted the old cursor");
+    spec.sort = CompareSort::delta_desc;
+    check(!compare_markdown(baseline, candidate, spec),
+          "a different hotspot order accepted the old cursor");
+    spec.cursor.clear();
+    const auto increases = prepare_compare(baseline, candidate, spec, {});
+    check(increases && increases->rows.size() == 3 &&
+              increases->rows.front().name.contains("+0x20") &&
+              increases->rows[1].name.contains("+0x10"),
+          "descending delta did not prioritize increases or preserve the cost tiebreaker");
+    spec.sort = CompareSort::delta_asc;
+    const auto decreases = prepare_compare(baseline, candidate, spec, {});
+    check(decreases && decreases->rows.front().name.contains("+0x10") &&
+              decreases->rows.back().name.contains("+0x20"),
+          "ascending delta did not prioritize decreases");
+    spec.sort.reset();
+    spec.cursor = first->next_cursor;
     spec.window = CompareWindow::independent;
     check(!compare_markdown(baseline, candidate, spec),
           "changing normalization windows accepted the old cursor");
@@ -1633,6 +1649,13 @@ void test_compare() {
               changed_build->text.contains("| 0 | 1 | 1 | N/A | new |") &&
               changed_build->text.contains("| 2 | 0 | -2 | -100% | removed |"),
           "identical RVAs from different PE builds were merged");
+    spec.sort = CompareSort::absolute_delta_asc;
+    const auto modest_changes = prepare_compare(baseline, new_build, spec, {});
+    check(modest_changes && modest_changes->rows.size() == 3 &&
+              modest_changes->rows.back().baseline.number == 2 &&
+              modest_changes->rows.back().candidate.number == 0,
+          "ascending absolute delta placed the largest reduction before smaller changes");
+    spec.sort.reset();
     spec.filter.tid = 9;
     check(!compare_markdown(baseline, candidate, spec),
           "comparison accepted a shared capture-local TID");
