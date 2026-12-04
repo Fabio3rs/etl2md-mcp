@@ -1628,6 +1628,36 @@ O `objdump -p` confirmou que os perfis estáticos importam apenas `ADVAPI32.dll`
 
 O ZIP gerado com GCC `-O3` e LTO ocupou 1.036.829 bytes, ante 1.117.758 bytes com GCC `-O3` sem LTO. Depois de conferir o SHA-256 e extrair o pacote com LTO, a CLI e o MCP reproduziram o mesmo resultado USB do Hantek com o `PATH` limitado aos diretórios do Windows. Os 11 testes do CTest passaram no build GCC com LTO. A integração MCP também passou com Clang e ThinLTO.
 
+### Perfis de compilação após a integração do backend perf
+
+Três ZIPs Windows x64 foram gerados da mesma árvore (`9dff5a8`) com GCC 16.2 e UCRT. Os três usaram
+`ETL2MD_MINGW_STATIC_RUNTIME=ON`, com `-O2 -DNDEBUG` ou `-O3 -DNDEBUG` em
+`CMAKE_CXX_FLAGS_RELEASE`. O perfil LTO usou `ETL2MD_RELEASE_IPO=ON` e o GNU Make da toolchain em
+`MAKE`. Os hashes SHA-256 do CPack conferiram. Os três executáveis importaram apenas DLLs do Windows e UCRT.
+
+| GCC Release | EXE (bytes) | ZIP (bytes) | Link (s) | USB CLI / MCP (ms) | Arquivos CLI / MCP (ms) | CPU perf CLI / MCP (ms) |
+|---|---:|---:|---:|---:|---:|---:|
+| `-O2` estático | 3.945.486 | 1.690.733 | 0,535 | 91,96 / 2,84 | 921,49 / 5,29 | 67,46 / 5,05 |
+| `-O3` estático | 4.300.302 | 1.845.464 | 0,534 | 89,61 / 2,83 | 688,28 / 5,60 | 62,01 / 5,23 |
+| `-O3` estático com LTO | 3.848.206 | 1.662.932 | 65,338 | 93,01 / 2,90 | 687,72 / 5,51 | 60,07 / 4,87 |
+
+O tempo de link vem do log do Ninja, durante builds que se sobrepuseram na mesma máquina. As consultas foram
+medidas depois dos builds, alternando a ordem dos perfis. São medianas de 15 execuções CLI com novo processo e
+cache de arquivos aquecido, e de 31 chamadas MCP com a captura já aberta. As consultas ranquearam cinco
+transferências USB no ETL físico do Hantek, cinco operações de arquivo por duração no ETLI de gravação do
+LibreScope e 50 hotspots por período no `perf.data` de CPU. Todos os relatórios coincidiram entre CLI, MCP e
+perfis, excluídos identificadores de artefato e cursor. O benchmark também conferiu os artefatos gravados pelo MCP.
+
+O perfil padrão `-O3` com runtimes MinGW estáticos reduziu em 25% o tempo mediano da CLI no ETLI de gravação
+em relação a `-O2`. O LTO reduziu o ZIP em 9,9% em relação ao pacote padrão, com diferenças inferiores a
+0,4 ms nas consultas MCP. Os três ZIPs extraídos passaram pelo smoke USB, limites de acesso e concorrência do
+MCP e fixtures `perf.data` com o `PATH` restrito ao Windows.
+
+`benchmarks/package_profiles.py` recebe a raiz das capturas, os três caminhos relativos em
+`--usb`, `--file` e `--cpu`, e um `--profile NOME=EXE` por binário extraído. O JSON de `--out`
+registra as amostras individuais, P50/P95/P99 e os hashes dos executáveis. Os pacotes e as medições desta
+rodada estão em `build/perf-work/optimization-audit-20261204-150208/`.
+
 O workflow do Windows verifica o SHA-256 e executa o binário extraído antes de anexar o ZIP. Com o `PATH` limitado ao Windows, o smoke test também verifica os guias instalados, indexa um ETL USB sintético, confere o Markdown da mesma consulta no CLI e no MCP e segue um ID de evidência. O executável extraído também executa a suíte de fixtures `perf.data`. Uma repetição local com o perfil Release estático UCRT gerou um ZIP de 1.565.089 bytes. O binário extraído abriu a captura real mesclada do Hantek e a captura perf do próprio etl2md, reproduzindo 8.776 conclusões USB e 648 amostras de CPU. A tabela de imports mostrou apenas DLLs do Windows, incluindo o UCRT.
 
 O perfil estático agora inclui o gerador de ETL e os executáveis dos testes de consulta e símbolos. O `objdump` confirmou apenas DLLs do Windows nos quatro binários. O CTest local passou em **11 de 11** com apenas `System32` e o diretório do Windows no `PATH`. O gerador criou o ETL do smoke test sob a mesma restrição, e a suíte portátil de `perf.data` passou com o executável extraído do ZIP de **1.686.601 bytes**. O workflow aplica esse `PATH` ao CTest e à geração da fixture do pacote.
