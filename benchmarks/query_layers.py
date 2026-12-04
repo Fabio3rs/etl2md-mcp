@@ -24,7 +24,7 @@ PEAK_COLUMNS = ("peak_resident_bytes", "peak_commit_bytes")
 OPEN_PEAK_COLUMNS = tuple("open_" + name for name in PEAK_COLUMNS)
 
 
-def process_peak_reader():
+def process_peak_reader(*, include_current=False):
     if sys.platform == "win32":
         import ctypes
         from ctypes import wintypes
@@ -33,7 +33,7 @@ def process_peak_reader():
             _fields_ = [("size", wintypes.DWORD), ("faults", wintypes.DWORD)] + [
                 (name, ctypes.c_size_t) for name in (
                     "peak_working_set", "working_set", "peak_paged_pool", "paged_pool",
-                    "peak_nonpaged_pool", "nonpaged_pool", "commit", "peak_commit",
+                    "peak_nonpaged_pool", "nonpaged_pool", "commit", "peak_commit", "private_usage",
                 )
             ]
 
@@ -57,7 +57,10 @@ def process_peak_reader():
                 memory = Counters()
                 if not get_memory(handle, ctypes.byref(memory), ctypes.sizeof(memory)):
                     raise ctypes.WinError(ctypes.get_last_error())
-                return dict(zip(PEAK_COLUMNS, (memory.peak_working_set, memory.peak_commit)))
+                result = dict(zip(PEAK_COLUMNS, (memory.peak_working_set, memory.peak_commit)))
+                if include_current:
+                    result.update(resident_bytes=memory.working_set, private_bytes=memory.private_usage)
+                return result
             finally:
                 close_handle(handle)
 
@@ -65,14 +68,21 @@ def process_peak_reader():
 
     if sys.platform.startswith("linux"):
         def read_linux(pid):
+            counters = {"VmHWM:": "peak_resident_bytes"}
+            if include_current:
+                counters["VmRSS:"] = "resident_bytes"
+            result = {}
             try:
                 with Path(f"/proc/{pid}/status").open() as status:
                     for line in status:
-                        if line.startswith("VmHWM:"):
-                            return {"peak_resident_bytes": int(line.split()[1]) * 1024}
+                        key, *values = line.split()
+                        if key in counters:
+                            result[counters[key]] = int(values[0]) * 1024
+                            if len(result) == len(counters):
+                                break
             except OSError:
                 pass
-            return {}
+            return result
 
         return read_linux
     return lambda pid: {}
@@ -123,7 +133,7 @@ async def measure(executable, core, trace, index, output, limit, thread, tokeniz
 
     root = Path(os.path.commonpath([trace.parent, index.parent]))
     cli_output = output / "cli.md"
-    view = {"cpu": "cpu.hotspots", "cpu-process": "cpu.hotspots",
+    view = {"cpu": "cpu.hotspots", "cpu-process": "cpu.hotspots", "cpu-buckets": "cpu.hotspots",
             "file": "file.io", "scheduler": "timeline",
             "usb-threshold": "timeline", "usb-findings": "findings"}[scenario]
     cli_args = [executable, "query", trace, "--index", index, "--view", view,
@@ -135,6 +145,11 @@ async def measure(executable, core, trace, index, output, limit, thread, tokeniz
     if scenario == "cpu-process":
         cli_args.extend(["--group-by", "process", "--sort", "count:desc", "--metrics", "count"])
         arguments.update(group_by=["process"], sort=[{"field": "count", "order": "desc"}], metrics=["count"])
+    elif scenario == "cpu-buckets":
+        cli_args.extend(["--group-by", "time_bucket,cpu", "--bucket-ns", "10", "--sort", "count:desc",
+                         "--metrics", "count"])
+        arguments.update(group_by=["time_bucket", "cpu"], options={"bucket_ns": "10"},
+                         sort=[{"field": "count", "order": "desc"}], metrics=["count"])
     elif scenario == "file":
         cli_args.extend(["--group-by", "fd", "--sort", "p99_desc", "--metrics", ",".join(FILE_METRICS)])
         arguments.update(group_by=["fd"], sort="p99_desc", metrics=FILE_METRICS)
@@ -299,7 +314,7 @@ if __name__ == "__main__":
     for name in ("executable", "core", "trace", "index"):
         parser.add_argument(name, type=lambda value: Path(value).resolve())
     parser.add_argument("sample_tid", type=int, nargs="?", help="TID for the filtered CPU case")
-    parser.add_argument("--scenario", choices=["cpu", "cpu-process", "file", "scheduler",
+    parser.add_argument("--scenario", choices=["cpu", "cpu-process", "cpu-buckets", "file", "scheduler",
                                                "usb-threshold", "usb-findings"], default="cpu")
     parser.add_argument("--encoding", help="Optional tiktoken encoding for sample token counts")
     args = parser.parse_intermixed_args()

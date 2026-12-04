@@ -32,7 +32,7 @@ int main(int argc, char **argv) {
     using namespace etl2md;
     if (argc != 6 && argc != 7) {
         std::cerr << "Usage: etl2md_query_layers_bench TRACE INDEX MARKDOWN "
-                     "LIMIT SAMPLED_TID|all [cpu|cpu-process|file|scheduler|usb-threshold|usb-findings]\n";
+                     "LIMIT SAMPLED_TID|all [cpu|cpu-process|cpu-buckets|file|scheduler|usb-threshold|usb-findings]\n";
         return 2;
     }
     try {
@@ -41,6 +41,11 @@ int main(int argc, char **argv) {
         spec.limit = number<std::size_t>(argv[4]);
         if (scenario == "cpu-process") {
             spec.group_by = {{GroupDimension::process, {}}};
+            spec.sort_keys = {{GroupSortField::count, SortOrder::desc}};
+            spec.metrics = {QueryMeasure::count};
+        } else if (scenario == "cpu-buckets") {
+            spec.group_by = {{GroupDimension::time_bucket, {}}, {GroupDimension::cpu, {}}};
+            spec.bucket_ns = 10;
             spec.sort_keys = {{GroupSortField::count, SortOrder::desc}};
             spec.metrics = {QueryMeasure::count};
         } else if (scenario == "file") {

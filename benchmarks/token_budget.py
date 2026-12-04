@@ -48,7 +48,7 @@ def context_tokens(tokenizer, result, *, markdown="", arguments=None, client_ins
 
 
 @contextmanager
-def session(command, *, cwd=None):
+def session(command, *, cwd=None, on_start=None):
     server = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd=cwd)
     request_id = 0
 
@@ -72,6 +72,8 @@ def session(command, *, cwd=None):
         return reply["result"], elapsed, len(payload), len(received)
 
     try:
+        if on_start is not None:
+            on_start(server.pid)
         yield send
         server.stdin.close()
         if server.wait(timeout=10):
