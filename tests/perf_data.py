@@ -64,6 +64,23 @@ def main(exe):
         assert ranked.index("0x1010") < ranked.index("0x1020"), ranked
         fixed = output("query", path, "--view", "cpu.hotspots", "--perf-event", "2", "--sort", "period_desc")
         assert "Known periods: 1/1 | Period sum: 100" in fixed, fixed
+
+        def records_across_blocks(record, pack):
+            def unrecognized(size):
+                return pack("IHH", 250, 0, size) + bytes(size - 8)
+
+            # Split a sample header at 64 KiB, then a maximum-length record body.
+            return (unrecognized(65533) + record(7, 10, pack("HxxI", 101, 42)) +
+                    unrecognized(65535) + record(7, 20, pack("HxxI", 101, 84)) +
+                    unrecognized(8))
+
+        for endian in ("<", ">"):
+            blocks = root / f"blocks-{ord(endian)}.perf.data"
+            blocks.write_bytes(trace_fixture(endian, "test", [("value", ["number"])], records_across_blocks))
+            page = output("query", blocks, *event_args, "--field", "number")
+            assert re.findall(r"^\| E(\d+) \|.*\| (\d+) \|$", page, re.M) == [("2", "42"), ("4", "84")], page
+            assert "| E5 |" in output("query", blocks, "--view", "events", "--event-id", "250")
+
         counter_fields = ("--field", "perf.read.nr", "--field", "perf.read.time_enabled_ns",
                           "--field", "perf.read.time_running_ns", "--field", "perf.read.0.value",
                           "--field", "perf.read.0.event", "--field", "perf.read.0.lost",

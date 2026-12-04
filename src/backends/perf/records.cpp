@@ -1,27 +1,65 @@
 #include "decoder.hpp"
 
+#include <array>
+#include <cstring>
+
 namespace etl2md::perf {
 
 using perf_wire::require;
 
+namespace {
+
+class RecordReader {
+  public:
+    RecordReader(File &file, Section data) : file_(file), unread_(data.size) {
+        file_.seek(data.offset);
+    }
+
+    std::span<const char> take(std::size_t size) {
+        if (size > available_.size()) {
+            refill();
+        }
+        require(size <= available_.size(), "PERF_INVALID: truncated file");
+        const auto result = available_.first(size);
+        available_ = available_.subspan(size);
+        return result;
+    }
+
+  private:
+    void refill() {
+        const auto retained = available_.size();
+        std::memmove(buffer_.data(), available_.data(), retained);
+        const auto bytes = static_cast<std::size_t>(
+            std::min<std::uint64_t>(unread_, buffer_.size() - retained));
+        file_.read_bytes(std::span(buffer_).subspan(retained, bytes));
+        unread_ -= bytes;
+        available_ = std::span(buffer_).first(retained + bytes);
+    }
+
+    File &file_;
+    std::uint64_t unread_;
+    // Every record size, including its header, fits in a uint16_t.
+    std::array<char, std::size_t{UINT16_MAX} + 1> buffer_;
+    std::span<const char> available_{buffer_.data(), std::size_t{0}};
+};
+
+} // namespace
+
 void Decoder::read_records(Section data, const std::stop_token &stop) {
-    file_.seek(data.offset);
-    std::array<char, record_header_bytes> header{};
-    std::vector<char> payload;
+    RecordReader reader(file_, data);
     while (data.size != 0) {
         if (stop.stop_requested()) {
             throw std::runtime_error("CANCELLED: perf ingestion cancelled");
         }
-        require(data.size >= header.size(),
+        require(data.size >= record_header_bytes,
                 "PERF_INVALID: truncated record header");
         require(input_.events.size() < event_limit_,
                 "BUDGET_EXCEEDED: perf headers exceed the capture budget");
-        file_.read_bytes(header);
-        Bytes fields(header, big_);
+        Bytes fields(reader.take(record_header_bytes), big_);
         const auto type = fields.get<std::uint32_t>();
         const auto misc = fields.get<std::uint16_t>();
         const auto size = fields.get<std::uint16_t>();
-        require(size >= header.size() && size <= data.size,
+        require(size >= record_header_bytes && size <= data.size,
                 "PERF_INVALID: record crosses data section boundary");
         require(type != Record::auxtrace && type != Record::auxtrace_info &&
                     type != Record::tracing_data &&
@@ -30,8 +68,7 @@ void Decoder::read_records(Section data, const std::stop_token &stop) {
                 "PERF_UNSUPPORTED: external or compressed record in data "
                 "section");
         data.size -= size;
-        payload.resize(size - header.size());
-        file_.read_bytes(payload);
+        const auto payload = reader.take(size - record_header_bytes);
         Event event{};
         event.sequence = input_.events.size() + 1;
         event.event_id = type <= UINT16_MAX
