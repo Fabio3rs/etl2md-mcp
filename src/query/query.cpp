@@ -857,32 +857,46 @@ Result<QueryResult> QueryExecution::run(const CaptureSnapshot &capture,
         if (stop.stop_requested()) {
             return std::unexpected("CANCELLED: query cancelled");
         }
-        if (cache->capture_ != &capture ||
-            cache->revision_ != capture.revision() ||
-            cache->filter_ != filter || cache->newest_first_ != newest_first) {
-            EventPageCache prepared;
-            prepared.capture_ = &capture;
-            prepared.revision_ = capture.revision();
-            prepared.filter_ = filter;
-            prepared.newest_first_ = newest_first;
-            prepared.matches_.resize((candidates.size() + bits_per_word - 1) /
-                                     bits_per_word);
+        const auto same_capture = [&](const EventPageCache::Selection &entry) {
+            return entry.capture == &capture &&
+                   entry.revision == capture.revision();
+        };
+        const auto matches_selection =
+            [&](const EventPageCache::Selection &entry) {
+                return same_capture(entry) &&
+                       entry.newest_first == newest_first &&
+                       entry.filter == filter;
+            };
+        auto &recent = cache->recent_;
+        auto &previous = cache->previous_;
+        const bool recent_matches = matches_selection(recent);
+        if (!recent_matches && matches_selection(previous)) {
+            std::swap(recent, previous);
+        } else if (!recent_matches) {
+            EventPageCache::Selection prepared;
+            prepared.capture = &capture;
+            prepared.revision = capture.revision();
+            prepared.filter = filter;
+            prepared.newest_first = newest_first;
+            prepared.candidates = candidates.size();
+            prepared.matches.resize((candidates.size() + bits_per_word - 1) /
+                                    bits_per_word);
             constexpr auto block_size = bits_per_word * words_per_block;
-            prepared.block_ranks_.reserve((candidates.size() + block_size - 1) /
-                                          block_size);
-            auto &summary = prepared.summary_;
+            prepared.block_ranks.reserve((candidates.size() + block_size - 1) /
+                                         block_size);
+            QueryResult summary;
             for (std::size_t index = 0; index < candidates.size(); ++index) {
                 if (index % block_size == 0) {
                     if (stop.stop_requested()) {
                         return std::unexpected("CANCELLED: query cancelled");
                     }
-                    prepared.block_ranks_.push_back(summary.matched_items);
+                    prepared.block_ranks.push_back(summary.matched_items);
                 }
                 const auto &event = candidates[index];
                 if (selects_event(capture, event, filter, summary)) {
                     const auto word = index / bits_per_word;
                     const auto bit = index % bits_per_word;
-                    prepared.matches_[word] |= std::uint64_t{1} << bit;
+                    prepared.matches[word] |= std::uint64_t{1} << bit;
                     ++summary.matched_items;
                     summary.matched_samples +=
                         event.profile_state == ProfileState::decoded;
@@ -891,16 +905,25 @@ Result<QueryResult> QueryExecution::run(const CaptureSnapshot &capture,
             if (stop.stop_requested()) {
                 return std::unexpected("CANCELLED: query cancelled");
             }
-            summary.matched_events = summary.matched_items;
-            *cache = std::move(prepared);
+            prepared.matched = summary.matched_items;
+            prepared.samples = summary.matched_samples;
+            prepared.unresolved = summary.unresolved_context_events;
+            prepared.undecidable = summary.undecidable_events;
+            if (same_capture(recent) &&
+                recent.candidates <=
+                    max_cached_candidates - prepared.candidates) {
+                previous = std::move(recent);
+            } else {
+                previous = {};
+            }
+            recent = std::move(prepared);
         }
-        result.matched_items = cache->summary_.matched_items;
-        result.matched_events = cache->summary_.matched_events;
-        result.matched_samples = cache->summary_.matched_samples;
-        result.unresolved_context_events =
-            cache->summary_.unresolved_context_events;
-        result.undecidable_events = cache->summary_.undecidable_events;
-        append_event_page(candidates, cache->matches_, cache->block_ranks_,
+        result.matched_items = recent.matched;
+        result.matched_events = recent.matched;
+        result.matched_samples = recent.samples;
+        result.unresolved_context_events = recent.unresolved;
+        result.undecidable_events = recent.undecidable;
+        append_event_page(candidates, recent.matches, recent.block_ranks,
                           spec.limit, result);
         return complete();
     }

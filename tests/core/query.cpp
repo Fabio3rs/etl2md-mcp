@@ -117,18 +117,33 @@ void test_query() {
             if (from != 0 && to != 0 && from >= to) {
                 continue;
             }
-            std::vector<std::uint64_t> reference, indexed;
-            for (const auto &event : capture.events()) {
-                if (matches(event, filter)) {
-                    reference.push_back(event.sequence);
+            for (const auto tid : {0U, 9U, 42U}) {
+                filter.header_tid = tid ? std::optional{tid} : std::nullopt;
+                std::vector<std::uint64_t> reference;
+                for (const auto &event : capture.events()) {
+                    if (matches(event, filter)) {
+                        reference.push_back(event.sequence);
+                    }
+                }
+                const QuerySpec comparison{.view = View::events,
+                                           .filter = filter,
+                                           .limit = events.size()};
+                EventPageCache cache;
+                for (auto *pages :
+                     {static_cast<EventPageCache *>(nullptr), &cache, &cache}) {
+                    const auto selected =
+                        execute_query(capture, comparison, {}, pages);
+                    check(selected &&
+                              selected->matched_events == reference.size(),
+                          "indexed selection count differs from full scan");
+                    std::vector<std::uint64_t> indexed;
+                    for (const auto &item : selected->items) {
+                        indexed.push_back(std::get<Event>(item).sequence);
+                    }
+                    check(reference == indexed,
+                          "indexed selection differs from full scan");
                 }
             }
-            for (const auto &event : select_time(capture.events(), filter)) {
-                if (matches(event, filter)) {
-                    indexed.push_back(event.sequence);
-                }
-            }
-            check(reference == indexed, "time index differs from full scan");
         }
     }
 }
@@ -162,16 +177,22 @@ void test_event_page_cache() {
             actual.push_back(std::get<Event>(cached->items[index]).sequence);
         }
         if (actual.size() == 1) {
-            // A drill-down and then another filter must leave old cursors
-            // usable against the original query.
+            // An inspection must leave the cursor of the listing usable.
             const auto inspect = execute_query(
                 capture, QuerySpec{.filter = {.sequence = 2}}, {}, &cache);
-            const auto other = execute_query(
-                capture, QuerySpec{.filter = {.event_id = 4}}, {}, &cache);
-            check(inspect && inspect->matched_items == 1 && other &&
-                      other->matched_items == 13'000 - ids.size(),
-                  "cache reused a different filter");
+            check(inspect && inspect->matched_items == 1,
+                  "inspection reused the listing filter");
         }
+        // Keep alternating the active selection while traversing the original
+        // cursor.
+        const QuerySpec other{
+            .filter = {.from_ns = 32, .to_ns = 34, .event_id = 4}};
+        const auto other_cached = execute_query(capture, other, {}, &cache);
+        const auto other_reference = query_markdown(capture, other);
+        check(other_cached && other_reference, "alternate selection failed");
+        const auto other_page = render_markdown(capture, other, *other_cached);
+        check(other_page && other_page->text == other_reference->text,
+              "alternate cached selection differs from a full scan");
         spec.limit = 2;
         spec.cursor = page->next_cursor;
     } while (!spec.cursor.empty());

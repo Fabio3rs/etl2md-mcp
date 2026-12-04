@@ -439,13 +439,18 @@ class EventPageCache {
   private:
     friend struct QueryExecution;
 
-    const CaptureSnapshot *capture_{};
-    std::string revision_;
-    EventFilter filter_;
-    bool newest_first_{};
-    std::vector<std::uint64_t> matches_;
-    std::vector<std::size_t> block_ranks_;
-    QueryResult summary_;
+    struct Selection {
+        const CaptureSnapshot *capture{};
+        std::string revision;
+        EventFilter filter;
+        bool newest_first{};
+        std::size_t candidates{};
+        std::vector<std::uint64_t> matches;
+        std::vector<std::size_t> block_ranks;
+        std::size_t matched{}, samples{}, unresolved{}, undecidable{};
+    };
+
+    Selection recent_, previous_;
 };
 
 struct MarkdownPage {
