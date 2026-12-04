@@ -1,3 +1,4 @@
+#include "views/io.hpp"
 #include "markdown_parts.hpp"
 #include "../query/calltree.hpp"
 #include "../query/capabilities.hpp"
@@ -21,6 +22,14 @@ static std::string_view sampled_period_unit(const CaptureSnapshot &capture, cons
     const auto &metrics = capture.metadata().perf_metrics;
     const auto sampled = std::ranges::find_if(metrics, [](const auto &metric) { return metric.samples != 0; });
     return sampled == metrics.end() ? "N/A" : sampled->period_unit();
+}
+
+void append_address(std::string &text, std::uint64_t value) {
+    char buffer[16];
+    const auto result =
+        std::to_chars(buffer, buffer + sizeof(buffer), value, 16);
+    text += "0x";
+    text.append(buffer, result.ptr);
 }
 
 void append_histogram_bounds(std::string &text, std::span<const std::uint64_t> bounds) {
@@ -309,49 +318,6 @@ void append_projection_cell(std::string &row, ProjectedMetric value) {
     }
 }
 
-void append_file_io_table(std::string &text, bool perf) {
-    if (perf) {
-        text += "\n\n| Start (ns) | Operation | Requested bytes | Returned "
-                "bytes | End (ns) | Elapsed (ns) | Errno | CPU | Issuing "
-                "TID | PID | Thread | Process | FD | Entry evidence | Exit "
-                "evidence |\n"
-                "|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---|"
-                "---:|---|---|\n";
-    } else {
-        text += "\n\n| Start (ns) | Operation | Requested bytes | Transferred "
-                "bytes | End (ns) | Elapsed (ns) | NTSTATUS | CPU | Issuing TID | PID "
-                "| Thread | Process | Path | Path evidence | Start evidence | Completion "
-                "evidence |\n"
-                "|---:|---|---:|---:|---:|---:|---|---:|---:|---:|---|---|---|"
-                "---|---|---|\n";
-    }
-}
-
-void append_io_group_table(std::string &text, const QuerySpec &spec) {
-    if (!spec.metrics.empty()) {
-        append_projection_header(text, spec);
-        return;
-    }
-    const bool duration_stats = group_needs_duration_stats(spec);
-    if (duration_stats) {
-        text += "\nDuration statistics use known durations only. Variance is "
-                "population variance (ns²). An overflowing sum is marked Overflow.";
-    }
-    text += "\n\n| Group | Operations | Known status | Failures | Known bytes | "
-            "Observed bytes | Known durations | p50 (ns) | p95 (ns) | p99 (ns) | "
-            "Max (ns) | P99 evidence | Max evidence |";
-    if (duration_stats) {
-        text += " Missing durations | Sum (ns) | Min (ns) | Mean (ns) | "
-                "Variance (ns²) | Stddev (ns) | p90 (ns) | p99.9 (ns) | "
-                "Min evidence | P90 evidence | P99.9 evidence |";
-    }
-    text += "\n|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|";
-    if (duration_stats) {
-        text += "---:|---:|---:|---:|---:|---:|---:|---:|---|---|---|";
-    }
-    text += '\n';
-}
-
 } // namespace markdown
 
 using namespace markdown;
@@ -425,14 +391,6 @@ void append_time(std::string &text, std::uint64_t value) {
     } else {
         append_number(text, value);
     }
-}
-
-void append_address(std::string &text, std::uint64_t value) {
-    char buffer[16];
-    const auto result =
-        std::to_chars(buffer, buffer + sizeof(buffer), value, 16);
-    text += "0x";
-    text.append(buffer, result.ptr);
 }
 
 void append_percentage(std::string &text, std::uint32_t bps) {
@@ -1184,195 +1142,15 @@ void append_header(std::string &text, const CaptureSnapshot &capture,
             "\n";
         break;
     }
-    case View::disk_io: {
-        const auto &disk = capture.disk();
-        const bool perf = capture.metadata().source == CaptureSource::perf;
-        text += perf
-                    ? "Linux block completion records can describe partial "
-                      "requests. Time and CPU refer to completion. Request "
-                      "latency and issuing identity require a request ID.\n"
-                    : "Time and CPU filters use the completion event. Issuing "
-                      "identity uses the observed start.\n";
-        text += "Capture-wide disk event candidates: ";
-        append_number(text, disk.candidates());
-        text += " | Undecoded or unusable: ";
-        append_number(text, disk.undecoded());
-        if (disk.omitted() != 0) {
-            text += " | Records omitted by budget: ";
-            append_number(text, disk.omitted());
-        }
-        text += " | Retained completions: ";
-        append_number(text, disk.operations().size());
-        if (disk.limited()) {
-            text += " | Disk retention or correlation budget reached";
-        }
-        text += ".\nPaired starts in selection: ";
-        append_number(text, result.disk_summary.paired);
-        text += " | Read bytes: ";
-        append_number(text, result.disk_summary.read_bytes);
-        text += " | Written bytes: ";
-        append_number(text, result.disk_summary.written_bytes);
-        if (perf) {
-            text += " | Known transfers: ";
-            append_number(text, result.disk_summary.known_transfers);
-            text += " | Known status: ";
-            append_number(text, result.disk_summary.known_status);
-            text += " | Failed completions: ";
-            append_number(text, result.disk_summary.failed);
-            if (!spec.group_by.empty()) {
-                text += '.';
-                append_io_group_table(text, spec);
-                break;
-            }
-            text += ".\n\n| Completed (ns) | Operation | Device | Completed "
-                    "bytes | Error | Elapsed (ns) | CPU | Completion evidence |\n"
-                    "|---:|---|---|---:|---:|---:|---:|---|\n";
-            break;
-        }
-        if (!spec.group_by.empty()) {
-            text += '.';
-            append_io_group_table(text, spec);
-            break;
-        }
-        text +=
-            ".\n\n| Completed (ns) | Operation | Disk | Completed bytes | "
-            "Start (ns) | Elapsed (ns) | CPU | Issuing TID | PID | Thread | "
-            "Process | Start evidence | Completion evidence |\n"
-            "|---:|---|---:|---:|---:|---:|---:|---:|---:|---|---|---|---|\n";
+    case View::disk_io:
+        append_disk_header(text, capture, spec, result);
         break;
-    }
-    case View::usb_io: {
-        const auto &usb = capture.usb();
-        const auto &summary = result.usb_summary;
-        text += "UCX and USBPORT control, bulk/interrupt and isochronous "
-                "transfers. "
-                "Time and CPU filters select by completion.\n"
-                "Capture-wide USB transfer candidates: ";
-        append_number(text, usb.seen());
-        text += " | Unsupported or unusable: ";
-        append_number(text, usb.undecoded());
-        text += " | Records omitted: ";
-        append_number(text, usb.omitted());
-        text += " | Dispatches without a verified pair: ";
-        append_number(text, usb.unmatched_starts());
-        text += ".\nPaired completions: ";
-        append_number(text, summary.paired);
-        text += " | Observed failures: ";
-        append_number(text, summary.failed);
-        text += " | Known transfers: ";
-        append_number(text, summary.known_transfers);
-        text += ".\nRequested bytes for paired completions: ";
-        if (summary.paired != 0) {
-            append_number(text, summary.requested_bytes);
-        } else {
-            text += "N/A";
-        }
-        text += " | Observed transferred bytes: ";
-        if (summary.known_transfers != 0) {
-            append_number(text, summary.transferred_bytes);
-        } else {
-            text += "N/A";
-        }
-        if (!spec.group_by.empty()) {
-            text += '.';
-            append_io_group_table(text, spec);
-            break;
-        }
-        text +=
-            ".\n\n| Completed (ns) | Provider | Transfer | Requested bytes | "
-            "Transferred bytes | Elapsed (ns) | CPU | USBD status | "
-            "NTSTATUS | ";
-        if (usb.has_isochronous()) {
-            text += "Iso packets | Iso packet errors | ";
-        }
-        text += "Dispatch evidence | Completion evidence | Device handle | "
-                "Pipe handle |\n"
-                "|---:|---|---|---:|---:|---:|---:|---:|---:|";
-        if (usb.has_isochronous()) {
-            text += "---:|---:|";
-        }
-        text += "---|---|---:|---:|\n";
+    case View::usb_io:
+        append_usb_header(text, capture, spec, result);
         break;
-    }
-    case View::file_io: {
-        const auto &files = capture.files();
-        const bool perf = capture.metadata().source == CaptureSource::perf;
-        text += perf
-                    ? "Linux syscall time, CPU and identity refer to entry. "
-                      "Bytes returned by a syscall describe logical I/O.\n"
-                    : "Time, CPU and issuing identity are taken at the request. "
-                      "Transferred bytes are shown for successful paired results.\n";
-        text += "Capture-wide file event candidates: ";
-        append_number(text, files.seen());
-        text += " | Undecoded or unusable: ";
-        append_number(text, files.undecoded());
-        text += " | Records omitted: ";
-        append_number(text, files.omitted());
-        if (perf) {
-            text += " | Exits without a verified entry: ";
-            append_number(text, files.unmatched_exits());
-            if (files.pairing_censored()) {
-                text += " | Pairing withheld after loss or unusable syscall identity";
-            }
-        } else {
-            text += " | Path records without retained text: ";
-            append_number(text, files.paths_omitted());
-        }
-        if (files.correlation_limited()) {
-            text += " | File retention or correlation budget reached";
-        }
-        const auto &summary = result.file_summary;
-        text += ".\nPaired completions: ";
-        append_number(text, summary.paired);
-        text += " | Known transfers: ";
-        append_number(text, summary.known_reads + summary.known_writes);
-        if (perf) {
-            text += " | Observed failures: ";
-            append_number(text, summary.failed);
-            text += " | Known requests with a byte count: ";
-            append_number(text, summary.requested_read.known + summary.requested_written.known);
-        } else {
-            text += " | Known paths: ";
-            append_number(text, summary.named);
-        }
-        text += ".\nRequested bytes";
-        if (perf) {
-            text += " for known counts";
-        }
-        text += " (read/write): ";
-        const auto append_requested = [&](const FileRequestTotal &total) {
-            if (perf && total.known == 0) {
-                text += "N/A";
-            } else if (total.wraps != 0) {
-                text += "Overflow";
-            } else {
-                append_number(text, total.bytes);
-            }
-        };
-        append_requested(summary.requested_read);
-        text += " / ";
-        append_requested(summary.requested_written);
-        text += " | Observed transferred bytes (read/write): ";
-        if (summary.known_reads != 0) {
-            append_number(text, summary.transferred_read);
-        } else {
-            text += "N/A";
-        }
-        text += " / ";
-        if (summary.known_writes != 0) {
-            append_number(text, summary.transferred_written);
-        } else {
-            text += "N/A";
-        }
-        if (!spec.group_by.empty()) {
-            text += '.';
-            append_io_group_table(text, spec);
-            break;
-        }
-        text += '.';
-        append_file_io_table(text, perf);
+    case View::file_io:
+        append_file_header(text, capture, spec, result);
         break;
-    }
     case View::findings: {
         const auto &summary = *result.findings;
         const auto rule = *spec.rule;
@@ -1901,25 +1679,7 @@ void append_header(std::string &text, const CaptureSnapshot &capture,
 void append_row(std::string &row, const QueryItem &item, const QueryResult &result,
                 const CaptureSnapshot &capture, const QuerySpec &spec) {
     const auto cell = [&](std::uint64_t value) {
-        row += " | ";
-        append_number(row, value);
-    };
-    const auto schedule_context = [&](const auto &interval) {
-        cell(interval.cpu);
-        if (interval.tid == unknown_os_id) {
-            row += " | N/A";
-        } else {
-            cell(interval.tid);
-        }
-        if (interval.pid == unknown_os_id) {
-            row += " | N/A";
-        } else {
-            cell(interval.pid);
-        }
-        row += " | ";
-        append_identity(row, 'T', interval.context.thread);
-        row += " | ";
-        append_identity(row, 'P', interval.context.process);
+        append_cell(row, value);
     };
     if (const auto *metric_row = std::get_if<PerfMetricRow>(&item)) {
         const auto &metric = *capture.perf_metric(metric_row->id);
@@ -2554,183 +2314,11 @@ void append_row(std::string &row, const QueryItem &item, const QueryResult &resu
             }
         }
     } else if (const auto *usb = std::get_if<UsbOperation>(&item)) {
-        row += "| ";
-        append_number(row, usb->completed.ns);
-        if (spec.view == View::findings) {
-            if (spec.rule == FindingRule::usb_latency) {
-                cell(usb->completed.ns - usb->started.ns);
-            }
-            cell(usb->cpu);
-            cell(usb->device);
-            if (usb->pipe != 0) {
-                cell(usb->pipe);
-            } else {
-                row += " | N/A";
-            }
-            if (spec.rule == FindingRule::usb_failures) {
-                row += " | ";
-                append_address(row, usb->usbd_status);
-                row += " | ";
-                if (usb->nt_status) {
-                    append_address(row, *usb->nt_status);
-                } else {
-                    row += "N/A";
-                }
-            }
-            row += " | ";
-            append_identity(row, 'E', usb->started.sequence);
-            row += " | ";
-            append_identity(row, 'E', usb->completed.sequence);
-            row += " |\n";
-            return;
-        }
-        row += usb->provider == UsbProvider::ucx ? " | UCX" : " | USBPORT";
-        switch (usb->kind) {
-        case UsbTransfer::control:
-            row += " | Control";
-            break;
-        case UsbTransfer::control_ex:
-            row += " | Control EX";
-            break;
-        case UsbTransfer::bulk_or_interrupt:
-            row += " | Bulk/interrupt";
-            break;
-        case UsbTransfer::isochronous:
-            row += " | Isochronous";
-            break;
-        }
-        if (usb->requested_bytes) {
-            cell(*usb->requested_bytes);
-        } else {
-            row += " | N/A";
-        }
-        if (usb->transferred_bytes) {
-            cell(*usb->transferred_bytes);
-        } else {
-            row += " | N/A";
-        }
-        if (usb->started.ns != unknown_time) {
-            cell(usb->completed.ns - usb->started.ns);
-        } else {
-            row += " | N/A";
-        }
-        cell(usb->cpu);
-        row += " | ";
-        append_address(row, usb->usbd_status);
-        row += " | ";
-        if (usb->nt_status) {
-            append_address(row, *usb->nt_status);
-        } else {
-            row += "N/A";
-        }
-        if (capture.usb().has_isochronous()) {
-            if (usb->packets) {
-                cell(usb->packets->total);
-                cell(usb->packets->errors);
-            } else {
-                row += " | N/A | N/A";
-            }
-        }
-        row += " | ";
-        append_identity(row, 'E', usb->started.sequence);
-        row += " | ";
-        append_identity(row, 'E', usb->completed.sequence);
-        cell(usb->device);
-        if (usb->pipe != 0) {
-            cell(usb->pipe);
-        } else {
-            row += " | N/A";
-        }
+        return append_usb_row(row, *usb, capture, spec);
     } else if (const auto *file = std::get_if<FileOperation>(&item)) {
-        const bool perf = capture.metadata().source == CaptureSource::perf;
-        row += "| ";
-        append_number(row, file->started.ns);
-        row += file->kind == FileOperationKind::write ? " | Write"
-               : file->kind == FileOperationKind::sync ? " | Sync"
-                                                       : " | Read";
-        if (file->has_request) {
-            cell(file->requested);
-        } else {
-            row += " | N/A";
-        }
-        if (file->has_transfer) {
-            cell(file->transferred);
-        } else {
-            row += " | N/A";
-        }
-        if (file->completed.ns != unknown_time) {
-            cell(file->completed.ns);
-            cell(file->completed.ns - file->started.ns);
-            if (!file->status_known) {
-                row += " | N/A";
-            } else if (perf) {
-                cell(file->status);
-            } else {
-                row += " | ";
-                append_address(row, file->status);
-            }
-        } else {
-            row += " | N/A | N/A | N/A";
-        }
-        schedule_context(*file);
-        row += " | ";
-        if (perf) {
-            row += file->descriptor ? std::to_string(*file->descriptor) : "N/A";
-        } else {
-            const auto path = capture.files().path(file->path);
-            append_escaped(row, path.empty() ? "N/A" : path);
-            row += " | ";
-            append_identity(row, 'E', file->name_evidence);
-        }
-        row += " | ";
-        append_identity(row, 'E', file->started.sequence);
-        row += " | ";
-        append_identity(row, 'E', file->completed.sequence);
+        return append_file_row(row, *file, capture);
     } else if (const auto *disk = std::get_if<DiskOperation>(&item)) {
-        row += "| ";
-        append_number(row, disk->completed.ns);
-        row += disk->kind == DiskOperationKind::read    ? " | Read"
-               : disk->kind == DiskOperationKind::write ? " | Write"
-                                                        : " | Flush";
-        const bool perf = capture.metadata().source == CaptureSource::perf;
-        if (perf) {
-            cell(disk->disk >> 20);
-            row += ':';
-            append_number(row, disk->disk & ((1U << 20) - 1));
-        } else {
-            cell(disk->disk);
-        }
-        if (disk->kind == DiskOperationKind::flush || !disk->has_transfer) {
-            row += " | N/A";
-        } else {
-            cell(disk->bytes);
-        }
-        if (perf) {
-            row += " | ";
-            row += disk->has_completion_status() ? std::to_string(disk->completion_error)
-                                                : "N/A";
-            row += " | N/A";
-            if (disk->cpu == UINT16_MAX) {
-                row += " | N/A";
-            } else {
-                cell(disk->cpu);
-            }
-            row += " | ";
-            append_identity(row, 'E', disk->completed.sequence);
-            row += " |\n";
-            return;
-        }
-        if (disk->started.ns == unknown_time) {
-            row += " | N/A | N/A";
-        } else {
-            cell(disk->started.ns);
-            cell(disk->completed.ns - disk->started.ns);
-        }
-        schedule_context(*disk);
-        row += " | ";
-        append_identity(row, 'E', disk->started.sequence);
-        row += " | ";
-        append_identity(row, 'E', disk->completed.sequence);
+        return append_disk_row(row, *disk, capture);
     } else if (const auto *ready = std::get_if<ReadyInterval>(&item)) {
         const auto &interval = ready->latency;
         row += "| ";
@@ -2743,7 +2331,7 @@ void append_row(std::string &row, const QueryItem &item, const QueryResult &resu
             cell(interval.first.ns - ready->blocked_since.ns);
             cell(ready->wait_reason);
         }
-        schedule_context(interval);
+        append_schedule_context(row, interval);
         row += " | ";
         append_identity(row, 'E', ready->blocked_since.sequence);
         if (capture.metadata().source == CaptureSource::perf) {
@@ -2836,7 +2424,7 @@ void append_row(std::string &row, const QueryItem &item, const QueryResult &resu
         append_number(row, interval->first.ns);
         cell(interval->last.ns);
         cell(interval->last.ns - interval->first.ns);
-        schedule_context(*interval);
+        append_schedule_context(row, *interval);
         row += " | ";
         append_identity(row, 'E', interval->first.sequence);
         row += " | ";

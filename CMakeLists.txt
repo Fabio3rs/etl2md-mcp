@@ -74,6 +74,10 @@ add_library(etl2md_core STATIC
     src/core/version.cpp
     src/format/compare.cpp
     src/format/markdown.cpp
+    src/format/views/disk.cpp
+    src/format/views/file.cpp
+    src/format/views/io.cpp
+    src/format/views/usb.cpp
     src/query/capabilities.cpp
     src/query/calltree.cpp
     src/query/grouping.cpp
