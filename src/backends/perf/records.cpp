@@ -39,7 +39,7 @@ class RecordReader {
     File &file_;
     std::uint64_t unread_;
     // Every record size, including its header, fits in a uint16_t.
-    std::array<char, std::size_t{UINT16_MAX} + 1> buffer_;
+    std::array<char, std::size_t{UINT16_MAX} + 1> buffer_{};
     std::span<const char> available_{buffer_.data(), std::size_t{0}};
 };
 
