@@ -1297,6 +1297,26 @@ Por padrão, o etl2md ordena pelo delta absoluto de período. O comando de refer
 
 Na mesma dupla, `delta:desc` priorizou `light` (**+4.008.016 ns**) e `delta:asc` priorizou `heavy` (**−4.008.016 ns**). Nos dois sentidos de ordenação por magnitude, `heavy` ficou primeiro pelo maior período observado, usado no desempate. Windows e WSL2 reproduziram os valores do `perf diff` e a mesma sequência via CLI e MCP em duas páginas de uma linha. O teste também abriu os eventos das páginas e verificou que mudar a ordem invalida o cursor.
 
+O benchmark versionado `hotspot-compare` confere o ranking e os períodos inteiros de cada símbolo, verifica a igualdade entre CLI e MCP e abre a evidência da primeira página de cada ordem. O JSON registra bytes e latência por mensagem. Com `--encoding o200k_base`, registra também tokens de Markdown, conteúdo estruturado e schema.
+
+Uma nova coleta com o workload do repositório, a 499 Hz no WSL2, confirmou deltas de **+8.016.032 ns** para `light` e **+2.004.008 ns** para `heavy`. A participação de `heavy` caiu **0,55 ponto percentual** no `perf diff`, apesar do aumento em período amostrado. Windows e WSL2 reproduziram os valores. No Windows, a primeira página por aumento e as duas inspeções somaram **1.329 tokens de Markdown** e **6.746 bytes de resposta**, com a captura já aberta. Os resultados de uma coleta por lado medem a variação observada entre execuções.
+
+Para repetir em Linux, ajuste `perf` e `etl2md` para os executáveis do ambiente e preserve o ELF no diretório da captura. Se o `perf diff` omitir a coluna DSO ao restringir o módulo, passe seu nome em `--reference-module`.
+
+```sh
+work=$(mktemp -d)
+g++ -std=c++23 -O2 -g -fno-omit-frame-pointer -pthread tests/perf_workload.cpp -o "$work/perf_workload"
+for side in baseline candidate; do
+  perf record -e cpu-clock:u -F 499 --call-graph fp --buildid-mmap -o "$work/$side.perf.data" \
+    -- "$work/perf_workload" "$work/$side.bin"
+done
+LC_ALL=C perf diff --compute delta --period --field-separator ';' --sort dso,symbol --dsos perf_workload \
+  "$work/baseline.perf.data" "$work/candidate.perf.data" > "$work/perf-diff.txt"
+python3 benchmarks/triage_mcp.py ./build/etl2md "$work" "$work/report" "$work" \
+  hotspot-compare baseline.perf.data candidate.perf.data "$work/perf-diff.txt" \
+  --reference-module perf_workload --pages 2
+```
+
 #### Builds distintos com a mesma quantidade de trabalho
 
 Uma segunda coleta no WSL2 usou `cpu-clock:u` a 999 Hz. Os dois builds GCC executaram 1.800 iterações da mesma sequência `light(heavy(state))` e devolveram o mesmo checksum, `13474373304792025091`. O baseline compilou as duas funções com `-O0`. O candidato usou `-O3` em `heavy` e `-Og` em `light`. Os Build IDs foram `2fe03c471c6b072b3d889d42077d552f2110657d` e `b16c92c1d4a46cb887e47f2bccfb17f0e68d23be`.

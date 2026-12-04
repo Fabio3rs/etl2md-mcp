@@ -1,4 +1,4 @@
-"""Replay the documented Hantek and etl2md profiling captures over MCP stdio."""
+"""Replay and measure profiling investigations over MCP stdio."""
 
 import argparse
 import html
@@ -257,6 +257,81 @@ def usb_compare(replay, args):
             "rows": reference[1], "candidate_peak": reference[2]}
 
 
+def perf_diff_periods(path, module):
+    periods = {}
+    for line in path.read_text(encoding="utf-8-sig").splitlines():
+        if not line.strip() or line.startswith("#"):
+            continue
+        columns = [field.strip() for field in line.split(";", maxsplit=5)]
+        if len(columns) == 5 and module:
+            columns.insert(4, module)
+        require(len(columns) == 6 and columns[-1][:4] in ("[.] ", "[k] "),
+                "Expected perf diff --compute delta --period --field-separator ';' --sort dso,symbol")
+        _, baseline, _, candidate, dso, symbol = columns
+        label = f"{dso}!{symbol[4:]}"
+        require(label not in periods, f"Duplicate reference row for {label}. Export one event.")
+        periods[label] = (int(baseline or 0), int(candidate or 0))
+    require(periods, "No periods found in perf diff output")
+    return periods
+
+
+def hotspot_compare(replay, args):
+    reference = perf_diff_periods(args.perf_diff, args.reference_module)
+    names = (args.baseline, args.candidate)
+    baseline, candidate = [replay.open(path=name, label=f"open-{side}")
+                           for side, name in zip(("baseline", "candidate"), names)]
+    options = {"baseline": baseline, "candidate": candidate, "view": "cpu.hotspots",
+               "match": "symbol", "weight": "period", "window": "independent",
+               "include_rows": True, "limit": args.limit}
+    command = [args.executable.resolve(), "compare", *(args.input_root.resolve() / name for name in names),
+               "--view", "cpu.hotspots", "--match", "symbol", "--weight", "period",
+               "--window", "independent", "--symbol-root", args.symbols.resolve(), "--limit", str(args.limit)]
+    if args.perf_event is not None:
+        options["filter"] = {"perf_event": args.perf_event}
+        command.extend(("--perf-event", str(args.perf_event)))
+
+    ranked = {}
+    for order in ("delta:desc", "delta:asc"):
+        request = dict(options, sort=order)
+        cli = [*command, "--sort", order]
+        records = []
+        seen = set()
+        for number in range(args.pages):
+            tag = f"{order.replace(':', '-')}-{number + 1}"
+            markdown, result = replay.call("compare", tag, **request)
+            direct = subprocess.check_output(cli, encoding="utf-8")
+            clean = r"^(?:Artifact|Next cursor): .+\n"
+            require(re.sub(clean, "", markdown, flags=re.M) == re.sub(clean, "", direct, flags=re.M),
+                    f"{tag}: CLI and MCP results differ")
+            require(result["rows"] and result["sort"] == order, f"{tag}: no ranked rows")
+            for row in result["rows"]:
+                label = row["label"]
+                require(label in reference and label not in seen, f"{tag}: missing or repeated symbol {label}")
+                seen.add(label)
+                values = int(row["baseline"]["value"]), int(row["candidate"]["value"])
+                delta = int(row["delta"])
+                require(values == reference[label] and delta == values[1] - values[0],
+                        f"{tag}: periods differ from perf diff for {label}")
+                records.append((label, delta))
+            if number == 0:
+                for index, action in enumerate(result["followups"]):
+                    inspect = action["arguments"]
+                    evidence, _ = replay.call(action["tool"], f"{tag}-evidence-{index + 1}", **inspect)
+                    require(table(evidence)[0]["Event"] == inspect["id"], f"{tag}: returned the wrong evidence")
+            if not result["has_more"]:
+                break
+            request["cursor"] = result["next_cursor"]
+            cli = [*command, "--sort", order, "--cursor", re.search(r"^Next cursor: (.+)$", direct, re.M)[1]]
+        deltas = [delta for _, delta in records]
+        expected = sorted((last - first for first, last in reference.values()), reverse=order.endswith("desc"))
+        require(deltas == expected[:len(deltas)] and (result["has_more"] or len(deltas) == len(expected)),
+                f"{order}: signed ranking differs from perf diff")
+        ranked[order] = {"rows": records, "has_more": result["has_more"]}
+    for capture in dict.fromkeys((baseline, candidate)):
+        replay.call("close_capture", "close-" + capture, capture=capture)
+    return ranked
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("executable", type=Path)
@@ -280,12 +355,22 @@ def main():
         usb_mode.add_argument(f"--{side}-scope", nargs=2, type=int, required=True, metavar=("DEVICE", "PIPE"))
         usb_mode.add_argument(f"--{side}-window", nargs=2, type=int, required=True, metavar=("FROM_NS", "TO_NS"))
     usb_mode.add_argument("--repeats", type=int, default=31, help="Total investigations, including the first")
+    hotspot_mode = modes.add_parser("hotspot-compare", help="Verify signed period rankings against perf diff")
+    hotspot_mode.add_argument("baseline", help="perf.data or ETLI relative to input_root")
+    hotspot_mode.add_argument("candidate", help="perf.data or ETLI relative to input_root")
+    hotspot_mode.add_argument("perf_diff", type=Path, help="Single-event perf diff reference with semicolon-separated fields")
+    hotspot_mode.add_argument("--reference-module", help="Module name when perf diff --dsos omitted its DSO column")
+    hotspot_mode.add_argument("--perf-event", type=int, help="Select the matching event ID from etl2md describe")
+    hotspot_mode.add_argument("--limit", type=int, default=1, help="Rows per page (default 1)")
+    hotspot_mode.add_argument("--pages", type=int, default=1, help="Maximum pages per sort order (default 1)")
     args = parser.parse_args()
     encoding = None
     if args.instructions and not args.encoding:
         parser.error("--instructions requires --encoding")
     if args.replay == "usb-compare" and args.repeats < 2:
         parser.error("--repeats requires at least two investigations")
+    if args.replay == "hotspot-compare" and (args.pages < 1 or not 1 <= args.limit <= 500):
+        parser.error("hotspot-compare requires positive --pages and --limit between 1 and 500")
     if args.encoding:
         import tiktoken
         encoding = tiktoken.get_encoding(args.encoding)
@@ -301,7 +386,8 @@ def main():
         replay.record("initialize", initialize(send), client_instructions=instructions)
         replay.record("initialized-notification", send("notifications/initialized", {}, True))
         replay.record("tools/list", send("tools/list", {}))
-        detail = {"hantek": hantek, "self-profile": self_profile, "usb-compare": usb_compare}[args.replay](replay, args)
+        detail = {"hantek": hantek, "self-profile": self_profile, "usb-compare": usb_compare,
+                  "hotspot-compare": hotspot_compare}[args.replay](replay, args)
     totals = {key: sum(call[key] for call in replay.calls.values())
               for key in replay.calls["initialize"]}
     report = {"messages": len(replay.calls), "responses": len(replay.calls) - 1,
