@@ -1,5 +1,7 @@
 # Validação e desempenho
 
+O baseline da refatoração recente, o perfil de abertura e os resultados A/B estão na [auditoria de desempenho](performance-audit.md).
+
 ## LibreScope Qt Quick com Hantek via WinUSB
 
 Em 4 de dezembro, o LibreScope já estava em aquisição USB ao vivo após a queda de energia. Duas janelas de cerca de 8 s renderam **3.568 pares** em visualização e **3.543 pares** na gravação, sem falhas entre as conclusões pareadas. As consultas de dois grupos por pipe localizaram um pico de **213,1157 ms** na abertura da janela de gravação, concluído em `E157` a **401,709 ms** do início do ETL. Ao repetir a consulta a partir de 0,5 s, as 3.431 conclusões restantes tiveram máximo de **0,6946 ms**. O xperf conferiu as contagens e os percentis por pipe. O gravador fechou **287 blocos** em três segmentos com **22.384 bytes**, com tamanho e CRC32 conferidos. O LibreScope voltou à aquisição ao vivo.

@@ -1,5 +1,7 @@
 # Polimento e otimização
 
+A [auditoria de desempenho](performance-audit.md) reúne as medições após a divisão do backend perf e do MCP.
+
 ## Orçamento de tokens
 
 Em uma captura WSL2 com 34 atributos de `sched`, syscalls de abertura e `cpu-clock:u`, o catálogo completo de `describe` para `events` retornou **3.416 tokens** somando Markdown e dados estruturados. A descoberta compacta com `describe` para `perf.metrics`, seguida de `query` com `filter.text: "cpu-clock"`, somou **502 tokens** na mesma métrica em `o200k_base`. A ação da linha encontrada abriu o ranking de CPU. Até a inspeção do primeiro hotspot, as cinco respostas usadas pela investigação somaram **1.011 tokens de Markdown**.
