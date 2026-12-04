@@ -164,7 +164,23 @@ endif()
 
 include(CTest)
 if(BUILD_TESTING)
-    add_executable(etl2md_query_test tests/query.cpp)
+    add_executable(etl2md_query_test
+        tests/core/main.cpp
+        tests/core/capture.cpp
+        tests/core/compare.cpp
+        tests/core/cpu.cpp
+        tests/core/entities.cpp
+        tests/core/grouping.cpp
+        tests/core/io.cpp
+        tests/core/query.cpp
+        tests/core/scheduler.cpp
+        tests/core/stacks.cpp
+        tests/core/timeline.cpp
+        tests/core/token_budget.cpp
+    )
+    if(WIN32)
+        target_sources(etl2md_query_test PRIVATE tests/core/windows_etw.cpp)
+    endif()
     target_link_libraries(etl2md_query_test PRIVATE etl2md_core)
     add_test(NAME core.query COMMAND etl2md_query_test)
     find_package(Python3 3.9 QUIET COMPONENTS Interpreter)
