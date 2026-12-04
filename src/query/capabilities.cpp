@@ -102,7 +102,8 @@ bool query_sort_supported(const CaptureSnapshot &capture, View view,
         }
         [[fallthrough]];
     case QuerySort::self_period_desc:
-        return perf && view == View::cpu_calltree && !grouped &&
+        return perf && !grouped &&
+            (view == View::cpu_calltree || (view == View::cpu_functions && sort == QuerySort::period_desc)) &&
             std::ranges::any_of(capture.metadata().perf_metrics,
                                 [](const auto &metric) { return metric.samples && metric.has_period(); });
     case QuerySort::inclusive_desc:
@@ -249,7 +250,7 @@ ViewCapabilities query_view_capabilities(const CaptureSnapshot &capture, View vi
             result.filters.push_back("function_rva");
         }
         result.metrics = {"samples"};
-        if ((view == View::cpu_hotspots || view == View::cpu_calltree) && std::ranges::any_of(capture.metadata().perf_metrics,
+        if (std::ranges::any_of(capture.metadata().perf_metrics,
                 [](const auto &metric) { return metric.samples != 0 && metric.has_period(); })) {
             result.metrics.push_back("sampled_period");
         }

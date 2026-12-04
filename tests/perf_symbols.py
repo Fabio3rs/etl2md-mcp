@@ -340,6 +340,23 @@ def main(executable, clang, symbolizer, objcopy, nm):
                 tool("close_capture", capture=frequency_handle)
                 opened = tool("open_capture", path=weighted.name, symbols="local")
                 weighted_handle = re.search(r"^Capture: (C\d+)$", opened, re.M)[1]
+                selected = {"perf_event": 1, "symbol": "leaf(int)"}
+                function_rank = call("tools/call", {"name": "query", "arguments": {
+                    "capture": weighted_handle, "view": "cpu.functions", "filter": selected,
+                    "sort": "period_desc"}})
+                assert not function_rank["isError"], function_rank
+                summary = function_rank["structuredContent"]
+                assert summary["function_period_coverage"] == {
+                    "selected_samples": "2", "known_periods": "2", "period": "12"}
+                assert re.sub(r"^Artifact: .+\n", "", function_rank["content"][0]["text"], flags=re.M) == invoke(
+                    executable, "query", weighted, "--view", "cpu.functions", "--perf-event", "1",
+                    "--symbol", "leaf(int)", "--sort", "period_desc", *symbol_options)
+                [action] = [step for step in summary["followups"] if step["arguments"].get("group_by") == ["source_line"]]
+                selection = action["arguments"]
+                assert selection["sort"] == "period_desc" and selection["options"] == {"coverage_by": "period"}
+                assert all(selection["filter"][key] == value for key, value in selected.items())
+                from_function = call("tools/call", {"name": action["tool"], "arguments": selection})
+                assert not from_function["isError"], from_function
                 by_period = call("tools/call", {"name": "query", "arguments": {
                     "capture": weighted_handle, "view": "cpu.hotspots", "filter": {"perf_event": 1, "symbol": "leaf(int)"},
                     "group_by": ["symbol"], "sort": "period_desc", "metrics": ["samples", "period"]}})
@@ -352,6 +369,7 @@ def main(executable, clang, symbolizer, objcopy, nm):
                 assert not detailed_period["isError"], detailed_period
                 [line] = detailed_period["structuredContent"]["rows"]
                 assert line["metrics"] == {"samples": "2", "period": "12", "share": 100}, line
+                assert from_function["structuredContent"]["rows"] == [line]
                 tool("close_capture", capture=weighted_handle)
                 opened = tool("open_capture", path=template_trace.name, symbols="local")
                 handle = re.search(r"^Capture: (C\d+)$", opened, re.M)[1]

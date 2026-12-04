@@ -200,6 +200,8 @@ struct FunctionRow {
     std::uint32_t stack{};
     bool resolved{};
     std::size_t samples_with_source_lines{};
+    std::optional<std::uint64_t> period{};
+    std::size_t known_periods{};
 
     [[nodiscard]] const ResolvedSymbol *sample_symbol(const CaptureSnapshot &capture) const;
 };

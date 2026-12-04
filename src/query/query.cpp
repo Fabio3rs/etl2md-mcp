@@ -1452,14 +1452,14 @@ Result<QueryResult> QueryExecution::run(const CaptureSnapshot &capture,
     }
     const bool weighted_tree = spec.view == View::cpu_calltree && calltree_sorts_by_period(spec.sort);
     const bool period_sort = group_sorts_by_period(spec);
-    if (period_sort && (!perf || (spec.view != View::cpu_hotspots && !weighted_tree))) {
+    if (period_sort && (!perf || (spec.view != View::cpu_hotspots && !weighted_tree && !functions))) {
         return std::unexpected(
             "INVALID_ARGUMENT: period_desc requires a perf CPU ranking or call tree");
     }
-    if (weighted_tree && filter.perf_event) {
+    if ((weighted_tree || (functions && period_sort)) && filter.perf_event) {
         const auto *metric = capture.perf_metric(*filter.perf_event);
         if (!metric->samples || !metric->has_period()) {
-            return std::unexpected("INVALID_FILTER: select a sampled perf event with periods for the call tree");
+            return std::unexpected("INVALID_FILTER: select a sampled perf event with periods from describe");
         }
     }
     if (const auto valid = validate_groups(capture, spec); !valid) {
@@ -2231,10 +2231,20 @@ Result<QueryResult> QueryExecution::run(const CaptureSnapshot &capture,
             auto &row = entry->second;
             ++row.count;
             row.samples_with_source_lines += symbol && !symbol->file.empty() && symbol->line != 0;
-            if (link && row.stack == 0) {
+            const auto period = period_sort ? capture.perf_period(event) : std::nullopt;
+            const bool known = period.has_value();
+            const bool had_period = row.period.has_value();
+            if (known) {
+                if (const auto added = add_period(period); !added) {
+                    return std::unexpected(added.error());
+                }
+                row.period = row.period.value_or(0) + *period;
+                ++row.known_periods;
+            }
+            if ((known && !had_period) || (link && row.stack == 0 && (!had_period || known))) {
                 row.ip = ip;
                 row.evidence = event.sequence;
-                row.stack = link->stack;
+                row.stack = link ? link->stack : 0;
             }
         } else if (spec.view == View::cpu_hotspots) {
             const auto key = std::pair{event.sample.thread_id,
@@ -2316,16 +2326,23 @@ Result<QueryResult> QueryExecution::run(const CaptureSnapshot &capture,
     } else if (functions) {
         std::vector<const FunctionRow *> ranked;
         ranked.reserve(function_counts.size());
+        const auto before = [period_sort](const FunctionRow &left, const FunctionRow &right) {
+            if (period_sort && left.period != right.period) {
+                return left.period > right.period;
+            }
+            return left.count > right.count;
+        };
         for (const auto &entry : function_counts) {
             const auto &function = entry.second;
             ranked.push_back(&function);
             if (function.resolved && (!result.leading_resolved_function ||
-                function.count > result.leading_resolved_function->count)) {
+                before(function, *result.leading_resolved_function))) {
                 result.leading_resolved_function = function;
             }
         }
-        std::ranges::stable_sort(ranked, std::ranges::greater{},
-                                 [](const auto *row) { return row->count; });
+        std::ranges::stable_sort(ranked, [&](const auto *left, const auto *right) {
+            return before(*left, *right);
+        });
         for (const auto *row : ranked) {
             add_item(*row);
         }

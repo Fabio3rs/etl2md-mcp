@@ -2153,6 +2153,12 @@ class Session {
             if (spec.filter.file_status || spec.filter.disk_status) {
                 structured["status_undecidable_count"] = plan->status_undecidable_events;
             }
+            if (spec.view == View::cpu_functions && spec.sort == QuerySort::period_desc) {
+                structured["function_period_coverage"] = {
+                    {"selected_samples", std::to_string(plan->matched_samples)},
+                    {"known_periods", std::to_string(plan->known_period_samples)},
+                    {"period", plan->known_period_samples ? Json(std::to_string(plan->selected_period)) : Json(nullptr)}};
+            }
             if (plan->findings && plan->findings->counter) {
                 structured["counter_coverage"] = counter_coverage(*plan->findings->counter);
                 structured["counter_coverage"]["observations"] = std::to_string(plan->findings->observations);
@@ -2370,7 +2376,8 @@ class Session {
                 std::optional<std::array<std::uint64_t, 4>> dispersion_events;
                 if (const auto *function = std::get_if<FunctionRow>(&plan->items.front());
                     function && function->samples_with_source_lines != 0) {
-                    add_function_lines(function->location, args.value("filter", Json::object()));
+                    add_function_lines(function->location, args.value("filter", Json::object()),
+                                       spec.sort == QuerySort::period_desc);
                 }
                 if (const auto *group = std::get_if<GroupRow>(&plan->items.front());
                     group && group->function && group->samples_with_source_lines != 0) {

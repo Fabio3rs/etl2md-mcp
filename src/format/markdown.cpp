@@ -12,6 +12,17 @@
 namespace etl2md {
 namespace markdown {
 
+static std::string_view sampled_period_unit(const CaptureSnapshot &capture, const EventFilter &filter) {
+    if (filter.perf_event) {
+        if (const auto *metric = capture.perf_metric(*filter.perf_event)) {
+            return metric->period_unit();
+        }
+    }
+    const auto &metrics = capture.metadata().perf_metrics;
+    const auto sampled = std::ranges::find_if(metrics, [](const auto &metric) { return metric.samples != 0; });
+    return sampled == metrics.end() ? "N/A" : sampled->period_unit();
+}
+
 void append_histogram_bounds(std::string &text, std::span<const std::uint64_t> bounds) {
     text += "Histogram upper bounds (inclusive, in metric units): ";
     for (std::size_t index = 0; index < bounds.size(); ++index) {
@@ -982,11 +993,31 @@ void append_header(std::string &text, const CaptureSnapshot &capture,
         text +=
             "\nCounts are self samples per function within one loaded image. "
             "Unresolved samples retain a module offset or a scoped virtual "
-            "address.\n\n"
-            "| Scope | Module | Location | Function | Sample source | Samples "
-            "| Evidence | "
-            "Stack |\n"
-            "|---|---|---|---|---|---:|---|---|\n";
+            "address.\n";
+        if (spec.sort == QuerySort::period_desc) {
+            text += "Known periods: ";
+            append_number(text, result.known_period_samples);
+            text += '/';
+            append_number(text, result.matched_samples);
+            text += " | Period unit: ";
+            text += sampled_period_unit(capture, spec.filter);
+            text += " | Selected period sum: ";
+            if (result.known_period_samples) {
+                append_number(text, result.selected_period);
+            } else {
+                text += "N/A";
+            }
+            text += ". Period sums use known self samples only.\n";
+        }
+        text += "\n| Scope | Module | Location | Function | Sample source | Samples |";
+        if (spec.sort == QuerySort::period_desc) {
+            text += " Period sum | Known periods |";
+        }
+        text += " Evidence | Stack |\n|---|---|---|---|---|---:|";
+        if (spec.sort == QuerySort::period_desc) {
+            text += "---:|---:|";
+        }
+        text += "---|---|\n";
         break;
     case View::cpu_calltree:
         text += "Order: oldest retained frame to sampled leaf. Scope: process, "
@@ -996,22 +1027,12 @@ void append_header(std::string &text, const CaptureSnapshot &capture,
                 "Depth-limited samples: ";
         append_number(text, result.depth_limited_samples);
         if (calltree_sorts_by_period(spec.sort)) {
-            const auto &metrics = capture.metadata().perf_metrics;
-            const auto *metric = spec.filter.perf_event ? capture.perf_metric(*spec.filter.perf_event) : nullptr;
-            if (!metric) {
-                const auto sampled = std::ranges::find_if(metrics, [](const auto &entry) { return entry.samples != 0; });
-                if (sampled != metrics.end()) {
-                    metric = &*sampled;
-                }
-            }
             text += "\nKnown periods among samples with stacks: ";
             append_number(text, result.known_period_samples);
             text += '/';
             append_number(text, result.samples_with_stacks);
-            if (metric) {
-                text += " | Period unit: ";
-                text += metric->period_unit();
-            }
+            text += " | Period unit: ";
+            text += sampled_period_unit(capture, spec.filter);
             text += ". Period sums use known weights only.";
         }
         text += "\n\n| Node | Parent | Depth | Scope | Address | Inclusive | Self |";
@@ -2099,6 +2120,14 @@ void append_row(std::string &row, const QueryItem &item, const QueryResult &resu
         row += " | ";
         append_source(row, symbol);
         cell(function->count);
+        if (spec.sort == QuerySort::period_desc) {
+            if (function->period) {
+                cell(*function->period);
+            } else {
+                row += " | N/A";
+            }
+            cell(function->known_periods);
+        }
         row += " | ";
         append_identity(row, 'E', function->evidence);
         row += " | ";

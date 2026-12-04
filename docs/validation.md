@@ -1288,6 +1288,8 @@ python3 benchmarks/query_layers.py "$bench/etl2md" "$bench/etl2md_query_layers_b
 
 Em duas capturas WSL2 do mesmo ELF `perf_workload`, cada execução registrou 695 amostras de `cpu-clock:u` e 1.392.785.560 ns de período total. Com janelas independentes e alinhamento por módulo e símbolo, a CLI e o MCP em Windows e WSL2 coincidiram com os períodos inteiros do `perf diff`. Os percentuais e os deltas de participação coincidiram dentro do arredondamento de 0,005 ponto percentual da referência. Ambas as funções foram resolvidas localmente. [Manual do perf diff](https://man7.org/linux/man-pages/man1/perf-diff.1.html)
 
+Na captura baseline, `cpu.functions` com `period_desc` reproduziu os **1.124.248.488 ns em 561 amostras** de `heavy` e os **268.537.072 ns em 134 amostras** de `light` que o `perf report --no-children` atribuiu às funções. Todas as 695 amostras do recorte tinham período conhecido. Seguindo o atalho da primeira função, a linha **14** de `perf_workload.cpp` liderou com **865.731.456 ns em 432 amostras**, ou **77,01%** do período próprio de `heavy`. O relatório do perf agrupado por símbolo e linha confirmou os quatro pares de contagem e período. No Windows, a primeira página de funções e as linhas da função líder custaram **892 tokens de Markdown e 668 tokens estruturados** em `o200k_base`, com a captura aberta. A CLI e o MCP coincidiram em Windows e WSL2.
+
 | Função | Baseline (ns) | Candidata (ns) | Delta (ns) | Delta de participação no perf diff (pp) |
 |---|---:|---:|---:|---:|
 | `heavy` | 1.124.248.488 | 1.120.240.472 | −4.008.016 | −0,29 |

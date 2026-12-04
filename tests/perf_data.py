@@ -723,6 +723,15 @@ def main(exe):
         stack = output("query", path, "--view", "cpu.calltree", "--perf-event", "1")
         assert "0x1010" in stack and "0x1020" in stack, stack
         tree_args = ("--view", "cpu.calltree", "--perf-event", "1")
+        function_args = ("--view", "cpu.functions", "--perf-event", "1")
+        count_functions = output("query", path, *function_args)
+        period_functions = output("query", path, *function_args, "--sort", "period_desc")
+        assert count_functions.index("0x1020") < count_functions.index("0x1010")
+        assert period_functions.index("0x1010") < period_functions.index("0x1020")
+        assert "Selected period sum: 9007199254741005" in period_functions
+        assert "| 1 | 9007199254740993 | 1 | E2 |" in period_functions
+        assert b"INVALID_FILTER" in invoke("query", path, "--view", "cpu.functions",
+                                           "--sort", "period_desc").stderr
         weighted_tree = output("query", path, *tree_args, "--sort", "period_desc")
         assert "Known periods among samples with stacks: 3/3 | Period unit: ns" in weighted_tree
         assert weighted_tree.index("0x1010") < weighted_tree.index("0x1020")
