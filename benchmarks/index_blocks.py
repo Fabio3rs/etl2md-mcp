@@ -19,6 +19,20 @@ DIRECTORY_ENTRY = struct.Struct("<QII")  # Offset, stored length, decoded length
 SCAN_CHUNK = 1024 * 1024
 
 
+def block_codec(name):
+    if name == "lz4":
+        import lz4
+        import lz4.block
+
+        return f"lz4 {lz4.__version__}, fast", lz4.block.compress, lz4.block.decompress
+    if name == "zstd":
+        import zstandard
+
+        return (f"zstandard {zstandard.__version__}, level 1", zstandard.ZstdCompressor(level=1).compress,
+                zstandard.ZstdDecompressor().decompress)
+    return f"zlib {zlib.ZLIB_RUNTIME_VERSION}, level 1", lambda block: zlib.compress(block, level=1), zlib.decompress
+
+
 def timed_scan(blocks):
     before = perf_counter_ns()
     digest = hashlib.sha256()
@@ -75,13 +89,13 @@ def profile_windows(source, windows, read):
     return metrics
 
 
-def profile_blocks(source, windows, block_size, expected_sha256, repeats):
+def profile_blocks(source, windows, block_size, expected_sha256, repeats, encode, decode):
     with tempfile.TemporaryFile() as file:
         directory = bytearray()
         before = perf_counter_ns()
         for start in range(0, len(source), block_size):
             block = source[start:start + block_size]
-            encoded = zlib.compress(block, level=1)
+            encoded = encode(block)
             directory.extend(DIRECTORY_ENTRY.pack(file.tell(), len(encoded), len(block)))
             file.write(encoded)
         file.flush()
@@ -91,7 +105,7 @@ def profile_blocks(source, windows, block_size, expected_sha256, repeats):
         with mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as packed:
             def block_at(index):
                 start, stored, size = DIRECTORY_ENTRY.unpack_from(directory, index * DIRECTORY_ENTRY.size)
-                data = zlib.decompress(packed[start:start + stored])
+                data = decode(packed[start:start + stored])
                 if len(data) != size:
                     raise ValueError(f"decoded block {index} has unexpected length")
                 return data, stored
@@ -121,7 +135,7 @@ def profile_blocks(source, windows, block_size, expected_sha256, repeats):
                     "windows": profile_windows(source, windows, read)}
 
 
-def profile(path, sizes, window_count, repeats):
+def profile(path, sizes, window_count, repeats, encode, decode):
     with path.open("rb") as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as source:
         if not source[:8].startswith(b"ETL2MDI"):
             raise ValueError(f"{path} is not an ETLI file")
@@ -134,7 +148,8 @@ def profile(path, sizes, window_count, repeats):
                 "raw_scan_sha256_p50_ms": statistics.median(elapsed for elapsed, _ in scans),
                 "raw_windows": profile_windows(source, windows,
                                                lambda offset, width: (source[offset:offset + width], width, 0)),
-                "compressed": [profile_blocks(source, windows, size, digest, repeats) for size in sizes]}
+                "compressed": [profile_blocks(source, windows, size, digest, repeats, encode, decode)
+                               for size in sizes]}
 
 
 def main():
@@ -143,12 +158,18 @@ def main():
     parser.add_argument("--block-kib", nargs="+", type=int, default=[64, 256, 1024])
     parser.add_argument("--windows", type=int, default=256)
     parser.add_argument("--scans", type=int, default=3)
+    parser.add_argument("--codec", choices=("zlib", "lz4", "zstd"), default="zlib",
+                        help="Codec for independent blocks. LZ4 and Zstd require optional Python packages.")
     args = parser.parse_args()
     if not all(1 <= size <= 65536 for size in args.block_kib) or min(args.windows, args.scans) < 1:
         parser.error("use block sizes from 1 to 65536 KiB and positive window and scan counts")
     sizes = [size * 1024 for size in args.block_kib]
-    run = {"codec": f"zlib {zlib.ZLIB_RUNTIME_VERSION}, level 1", "window_trials": args.windows,
-           "scan_trials": args.scans, "cases": [profile(path, sizes, args.windows, args.scans)
+    try:
+        codec, encode, decode = block_codec(args.codec)
+    except ImportError as exc:
+        parser.error(str(exc))
+    run = {"codec": codec, "window_trials": args.windows,
+           "scan_trials": args.scans, "cases": [profile(path, sizes, args.windows, args.scans, encode, decode)
                                                 for path in args.index]}
     print(json.dumps(run, indent=2))
 
