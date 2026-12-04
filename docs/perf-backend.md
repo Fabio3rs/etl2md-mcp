@@ -2,6 +2,43 @@
 
 O etl2md abre arquivos `perf.data` finalizados diretamente no Windows e no Linux. A leitura funciona offline e dispensa o executável `perf` na máquina de análise. Para gravar, use `perf record` no Linux com os eventos que o kernel disponibiliza. Em ambientes virtualizados, comece com `cpu-clock:u` e confira separadamente a disponibilidade da PMU e dos tracepoints. [Formato de arquivo](https://github.com/torvalds/linux/blob/master/tools/perf/Documentation/perf.data-file-format.txt) · [ABI dos eventos](https://github.com/torvalds/linux/blob/master/include/uapi/linux/perf_event.h)
 
+## Comparação dos caminhos de ingestão
+
+No WSL2, com perf 6.8.12, comparamos a saída de texto de `perf script` com um plugin experimental
+`dlfilter` C++ de ABI C. O plugin escreve registros binários com IP, PID, TID, CPU, timestamp, ID do
+evento, período, peso, origem dos dados, callchain e payload bruto. O script de medição conferiu a sequência,
+PID, TID, CPU, timestamp em nanossegundos, período, identidade do evento e IP quando presente na linha de
+texto. O corpus de CPU trouxe 249.018 entradas de callchain e o de scheduler trouxe 18.652 bytes de
+payload bruto. Os campos de peso e origem foram transmitidos pelo protótipo. As duas capturas só
+permitiram validar a presença dos campos no formato de saída. [ABI do dlfilter no perf 6.8](https://github.com/torvalds/linux/blob/v6.8/tools/perf/include/perf/perf_dlfilter.h)
+
+| Captura real | Amostras exportadas | Cabeçalhos na leitura nativa | Texto (bytes) | Binário (bytes) | Texto / plugin / leitura nativa (ms) |
+|---|---:|---:|---:|---:|---:|
+| CPU `cpu-clock:u` | 49.770 | 49.964 | 6.821.514 | 6.371.904 | 115,83 / 16,90 / 65,32 |
+| Scheduler | 333 | 437 | 31.302 | 47.956 | 166,11 / 16,92 / 4,40 |
+
+Os tempos são medianas de 12 processos por caminho, iniciados em ordem rotativa, com cache quente,
+capturas no filesystem do WSL2 e saída para `/dev/null`. As exportações incluem a formatação dentro
+do perf. A leitura nativa inclui a construção do snapshot e um resumo `describe`; as saídas têm escopos
+diferentes. `perf report -D` confirmou os dois totais de amostras e de cabeçalhos. O plugin reduz o
+custo de exportar amostras e exige o executável Linux `perf`. O callback de amostras deixa de fora
+registros de mapeamento, processo e perda. Para ingestão offline portátil, o projeto usa o leitor
+nativo. `perf script` e `perf report` servem como referências independentes.
+[Contrato do callback](https://www.man7.org/linux/man-pages/man1/perf-dlfilter.1.html)
+
+Com `perf_dlfilter.h` da versão do perf, salve o cabeçalho e compile o protótipo a partir da raiz
+do repositório. Informe as capturas e o caminho do perf que funciona no ambiente.
+
+```bash
+g++ -std=c++23 -O2 -Wall -Wextra -fPIC -shared -I /pasta/do/cabecalho \
+  benchmarks/perf_dlfilter.cpp -o samples.so
+python3 benchmarks/perf_ingestion_paths.py --plugin ./samples.so --etl2md ./build/etl2md \
+  cpu.perf.data sched.perf.data > ingestion-paths.json
+```
+
+O replay local em `build/perf-work/ingestion-paths-20261204/` usa `large-cpu.perf.data` de
+`query-bench-9f1ca66f/` e `sched.perf.data` de `clean-ci-20261204-142019/portability-corpus/`.
+
 ```sh
 perf record -e cpu-clock:u -F 499 --sample-cpu --call-graph fp -o cpu.perf.data -- ./meu_programa
 etl2md describe cpu.perf.data --view cpu.hotspots
