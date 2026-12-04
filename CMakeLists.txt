@@ -91,6 +91,7 @@ add_library(etl2md_core STATIC
     src/query/names.cpp
     src/query/validation.cpp
     src/query/timeline.cpp
+    src/query/timeline_metrics.cpp
     src/query/findings.cpp
     src/query/compare.cpp
 )
