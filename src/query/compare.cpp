@@ -2,6 +2,7 @@
 
 #include "../core/digest.hpp"
 #include "capabilities.hpp"
+#include "cursor.hpp"
 #include "grouping.hpp"
 #include "perf_stat.hpp"
 #include "selection.hpp"

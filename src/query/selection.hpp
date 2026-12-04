@@ -16,8 +16,6 @@ using SampleVisitor = std::function<Result<void>(const Event &)>;
                                                 const EventFilter &filter,
                                                 const SampleVisitor &visitor,
                                                 std::stop_token stop);
-[[nodiscard]] std::string query_cursor_prefix(const CaptureSnapshot &capture,
-                                              const QuerySpec &spec);
 
 template <typename T>
 bool matches_value(T value, const std::optional<T> &filter) {
