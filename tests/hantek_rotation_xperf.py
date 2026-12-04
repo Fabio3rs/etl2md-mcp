@@ -148,6 +148,25 @@ def check_windows(replay, capture, source):
                       for row in table(md))
     assert coverage == sorted((len(rows), len(rows), 0) for rows in pipes.values()), md
 
+    md, peak = replay.call("query", "usb-latency-peak", capture=capture, view="findings",
+                           options={"rule": "usb.transfer.latency.v1"}, limit=1)
+    usb = table(md)[0]
+    last = int(usb["Completed (ns)"])
+    first = last - int(usb["Elapsed (ns)"])
+    ref_end, ref_duration, _ = max((row for rows in pipes.values() for row in rows),
+                                   key=lambda row: row[1])
+    assert abs(last - ref_end * 1000) <= 1000 and abs(first - (ref_end - ref_duration) * 1000) <= 1000
+    overlap = {}
+    for view, anchor in (("file.io", "Start (ns)"), ("disk.io", "Completed (ns)"),
+                         ("scheduler.ready", "Switch in (ns)")):
+        [action] = [step["arguments"] for step in peak["followups"]
+                    if step["arguments"].get("view") == view]
+        assert action["filter"] == {"from_ns": str(first), "to_ns": str(last)}, action
+        page, info = replay.follow(peak, f"usb-overlap-{view}", view=view)
+        rows = table(page)
+        assert 0 < len(rows) <= 3 and all(first <= int(row[anchor]) < last for row in rows), page
+        overlap[view] = (info["matched_count"], rows)
+
     md, _ = replay.call("query", "flushes", capture=capture, view="file.io",
                         filter={"path": "physical_part", "operation": "sync"}, limit=8)
     report = {}
@@ -213,7 +232,7 @@ def check_windows(replay, capture, source):
     assert set(report) == set(flushes), report
     assert all(report[i][1][("0x81", "during")][0] > 1 for i in (1, 2, 3)), report
     assert report[4][1][("0x81", "during")][0] == 0, report
-    return report
+    return overlap, report
 
 
 def check_switch_in_stack(replay, capture, xperf, trace, entry, work):
@@ -264,14 +283,16 @@ def main(exe, xperf, trace):
                 replay = Replay(send, output, encoding=None)
                 md, _ = replay.call("open_capture", "open", path=capture_source.name, storage="disk")
                 capture = re.search(r"^Capture: (C\d+)$", md, re.M)[1]
-                report = check_windows(replay, capture, source)
+                overlap, report = check_windows(replay, capture, source)
                 if capture_source == trace:
                     check_switch_in_stack(replay, capture, xperf, trace, report[1][0], work)
-                reports.append(report)
+                reports.append((overlap, report))
                 replay.call("close_capture", "close", capture=capture)
         raw, indexed = reports
         assert raw == indexed, "USB or flush results changed after reopening the index"
-        for segment, (_, _, boundary_gaps) in raw.items():
+        for view, (matched, rows) in raw[0].items():
+            print(f"USB peak overlap in {view}: matched={matched}, highest={rows[0]}")
+        for segment, (_, _, boundary_gaps) in raw[1].items():
             for endpoint, phases in boundary_gaps.items():
                 print(f"Segment {segment}, endpoint {endpoint} (covered ns, maximum gap ns, event pair): {phases}")
 

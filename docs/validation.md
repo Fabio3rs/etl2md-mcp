@@ -1493,6 +1493,17 @@ Em um segundo ensaio, o leitor do próprio ETLI passou a usar blocos de **1 MiB*
 
 Com apenas `merged-usb.etli` no diretório de entrada, o MCP no Windows e no WSL2 devolveu `standalone_index`, `source=etl` e `storage=disk`. A consulta reutilizou o identificador de `structuredContent` para ranquear **8.776 conclusões USB pareadas** e abriu os dois eventos da transferência de **212,4964 ms**. O teste de portabilidade de perf também verifica os modos `raw` e `verified_index`.
 
+Do achado de **212,4964 ms** no ETL físico mesclado, três ações do MCP abriram o intervalo
+`[1425884700, 1638381100) ns`. Encontraram **2 pedidos de arquivo**, **1 conclusão de disco** e
+**908 esperas na fila pronta**. O pedido de arquivo mais lento foi uma escrita do PID 4 de
+**540,5 µs** (`E257901/E257962`); a escrita no disco 0 levou **401,6 µs** (`E257909/E257950`).
+A maior espera na fila pronta foi de **1,8614 ms** no TID 2336 (`E265236/E265358`).
+O teste confere o intervalo da transferência com o xperf, executa os três atalhos no ETL e no ETLI
+e verifica que ambos reproduzem as contagens e evidências. Cada ranking devolve até três linhas.
+Os resultados descrevem atividade simultânea do sistema. O vínculo causal da espera USB continua indeterminado.
+Com o ETLI aberto, o replay do pacote Windows recebeu **9.567 bytes JSON-RPC** nas quatro respostas
+do achado e dos rankings. O MCP do WSL2 devolveu as mesmas linhas e evidências sobre o mesmo ETLI.
+
 As descrições de abertura acrescentaram **25 tokens** ao catálogo `tools/list`, que passou de **3.733 para 3.758 tokens** em `o200k_base`, medidos com `benchmarks/token_budget.py --catalog-only`.
 
 Com a seleção de regra e PID em `describe`, o catálogo passou de **3.758 para 3.792 tokens**. No ETLI isolado do Hantek, a ação de `describe` para `usb.transfer.latency.v1` devolveu um achado acima do limiar padrão e abriu **E256757** e **E266608**, separados por **212,4964 ms**. O exemplo CLI, o relatório da regra e os artefatos publicados coincidiram.

@@ -677,6 +677,9 @@ def main(executable, generator):
                     assert f'| {evidence["id"]} | {evidence["time_ns"]} |' in page
                 wrong_time = completion_action | {"time_ns": str(int(completion_action["time_ns"]) + 1)}
                 assert "EVENT_NOT_FOUND" in tool("inspect", wrong_time, error=True)
+                assert not {"file.io", "disk.io", "scheduler.ready"}.intersection(
+                    step["arguments"].get("view") for step in actions
+                ), actions
                 [detail] = [step["arguments"] for step in actions if step["arguments"].get("view") == "usb.io"]
                 assert all(detail["filter"][key] == value for key, value in finding_args["filter"].items())
                 assert "Selected USB completions: 1" in tool("query", detail)

@@ -2653,6 +2653,32 @@ class Session {
                     }
                     }
                     followups.push_back({{"tool", "query"}, {"arguments", std::move(detail)}});
+                    if (*rule == FindingRule::usb_latency) {
+                        const auto &usb = std::get<UsbOperation>(plan->items.front());
+                        if (usb.started.sequence != 0 &&
+                            usb.started.ns < usb.completed.ns && usb.completed.ns != unknown_time) {
+                            // A USB device or pipe does not identify the thread or file
+                            // responsible for activity elsewhere in the same interval.
+                            const Json window = {{"from_ns", std::to_string(usb.started.ns)},
+                                                 {"to_ns", std::to_string(usb.completed.ns)}};
+                            for (const auto &[view, description] : {
+                                     std::pair{View::file_io, "Rank file requests issued while this USB transfer was in flight."},
+                                     std::pair{View::disk_io, "Rank disk operations completed during this USB transfer."},
+                                     std::pair{View::scheduler_ready, "Rank scheduler ready waits ending during this USB transfer."}}) {
+                                if (!query_view_available(snapshot, view)) {
+                                    continue;
+                                }
+                                Json context = {{"capture", handle}, {"view", view_name(view)},
+                                                {"filter", window}, {"sort", "duration_desc"},
+                                                {"limit", 3}, {"max_bytes", spec.max_bytes}};
+                                if (spec.max_tokens) {
+                                    context["max_tokens"] = *spec.max_tokens;
+                                }
+                                followups.push_back({{"tool", "query"}, {"arguments", std::move(context)},
+                                                     {"description", description}});
+                            }
+                        }
+                    }
                 }
                 const auto timeline_keys = spec.view == View::timeline ? timeline_sort_keys(spec)
                                                                        : std::vector<GroupSortKey>{};
