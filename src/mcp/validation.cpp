@@ -115,4 +115,17 @@ Result<void> parse_rpc_filter(EventFilter &filter, const Json &fields) {
     return {};
 }
 
+Result<std::vector<std::uint64_t>> parse_histogram_bounds(const Json &bounds) {
+    std::vector<std::uint64_t> result;
+    result.reserve(bounds.size());
+    for (const auto &value : bounds) {
+        const auto bound = decimal<std::uint64_t>(value.get_ref<const std::string &>());
+        if (!bound) {
+            return std::unexpected(bound.error());
+        }
+        result.push_back(*bound);
+    }
+    return result;
+}
+
 } // namespace etl2md::mcp

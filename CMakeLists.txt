@@ -118,7 +118,20 @@ add_executable(etl2md
     src/mcp/paths.cpp
     src/mcp/protocol.cpp
     src/mcp/request_queue.cpp
+    src/mcp/responses/common.cpp
+    src/mcp/responses/compare.cpp
+    src/mcp/responses/coverage.cpp
+    src/mcp/responses/followups.cpp
+    src/mcp/responses/io.cpp
+    src/mcp/responses/query.cpp
     src/mcp/schema.cpp
+    src/mcp/session.cpp
+    src/mcp/tools/capture.cpp
+    src/mcp/tools/compare.cpp
+    src/mcp/tools/describe.cpp
+    src/mcp/tools/export.cpp
+    src/mcp/tools/inspect.cpp
+    src/mcp/tools/query.cpp
     src/mcp/transport_stdio.cpp
     src/mcp/validation.cpp
 )
