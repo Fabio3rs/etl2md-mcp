@@ -35,4 +35,4 @@ jobs:
       - name: Require and run portable tests
         run: |
           python3 .github/scripts/run-ctest.py ctest build/actions-linux \
-            core.query integration.perf_data integration.perf_symbols cli.help cli.version
+            core.query integration.perf_data integration.mcp_boundaries integration.perf_symbols cli.help cli.version

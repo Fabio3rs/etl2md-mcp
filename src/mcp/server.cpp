@@ -24,6 +24,14 @@
 #include <stdexcept>
 #include <thread>
 
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace etl2md {
 namespace {
 
@@ -441,13 +449,47 @@ bool inside(const fs::path &root, const fs::path &path) {
     return mismatch.in1 == root.end() && mismatch.in2 != path.end();
 }
 
+fs::path resolved_path(const fs::path &path, std::error_code &error) {
+#ifdef _WIN32
+    // The MinGW filesystem canonicalizer can retain junction components.
+    const auto opened = CreateFileW(path.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                   nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (opened == INVALID_HANDLE_VALUE) {
+        error = {static_cast<int>(GetLastError()), std::system_category()};
+        return {};
+    }
+    const std::unique_ptr<void, decltype(&CloseHandle)> handle(opened, CloseHandle);
+    constexpr DWORD flags = FILE_NAME_NORMALIZED | VOLUME_NAME_DOS;
+    const auto capacity = GetFinalPathNameByHandleW(handle.get(), nullptr, 0, flags);
+    if (capacity == 0) {
+        error = {static_cast<int>(GetLastError()), std::system_category()};
+        return {};
+    }
+    std::wstring text(capacity, L'\0');
+    const auto length = GetFinalPathNameByHandleW(handle.get(), text.data(), capacity, flags);
+    if (length == 0) {
+        error = {static_cast<int>(GetLastError()), std::system_category()};
+        return {};
+    }
+    if (length >= capacity || length < 7 || !text.starts_with(L"\\\\?\\") || text[5] != L':' || text[6] != L'\\') {
+        error = std::make_error_code(std::errc::invalid_argument);
+        return {};
+    }
+    text.resize(length);
+    error.clear();
+    return fs::path(text.substr(4));
+#else
+    return fs::canonical(path, error);
+#endif
+}
+
 Result<fs::path> resolve_input(const fs::path &root,
                                const fs::path &requested) {
     if (!normal_path(requested)) {
         return std::unexpected("INPUT_DENIED: invalid local path");
     }
     std::error_code ec;
-    auto path = fs::canonical(root / requested, ec);
+    auto path = resolved_path(root / requested, ec);
     if (ec || !normal_path(path) || !inside(root, path) ||
         !fs::is_regular_file(path, ec)) {
         return std::unexpected("INPUT_DENIED: capture must be a regular file "
@@ -549,7 +591,7 @@ struct Artifacts {
         }
         const auto path = root / relative;
         std::error_code ec;
-        const auto parent = fs::canonical(path.parent_path(), ec);
+        const auto parent = resolved_path(path.parent_path(), ec);
         if (ec || parent != root / folder || fs::exists(path, ec) || ec) {
             return std::unexpected(
                 "OUTPUT_WRITE_FAILED: artifact destination changed");
@@ -1345,12 +1387,12 @@ class Session {
                                            "directory under the symbol root");
                 }
                 std::error_code ec;
-                const auto root = fs::canonical(symbol_root_, ec);
+                const auto root = resolved_path(symbol_root_, ec);
                 if (ec) {
                     return std::unexpected(
                         "SYMBOL_INPUT: symbol root is unavailable");
                 }
-                requested_symbols = fs::canonical(root / directory, ec);
+                requested_symbols = resolved_path(root / directory, ec);
                 if (ec || !inside(root, requested_symbols) ||
                     !fs::is_directory(requested_symbols, ec)) {
                     return std::unexpected("SYMBOL_INPUT: symbol directory "
@@ -1989,7 +2031,7 @@ class Session {
             const auto relative = artifacts_.reserve_name("export-");
             const auto destination = artifacts_.root / relative;
             std::error_code ec;
-            if (fs::canonical(destination.parent_path(), ec) !=
+            if (resolved_path(destination.parent_path(), ec) !=
                     artifacts_.root / artifacts_.folder ||
                 ec) {
                 return std::unexpected(
@@ -3616,9 +3658,10 @@ int run_mcp(const fs::path &input_root, const fs::path &output_root,
         std::cerr << "etl2md: MCP roots must be local directory paths\n";
         return 1;
     }
-    const auto input = fs::canonical(input_root);
-    const auto output = fs::canonical(output_root);
-    if (!normal_path(input) || !normal_path(output) ||
+    std::error_code input_error, output_error;
+    const auto input = resolved_path(input_root, input_error);
+    const auto output = resolved_path(output_root, output_error);
+    if (input_error || output_error || !normal_path(input) || !normal_path(output) ||
         !fs::is_directory(input) || !fs::is_directory(output)) {
         std::cerr << "etl2md: MCP roots must be existing local directories\n";
         return 1;

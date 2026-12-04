@@ -173,6 +173,10 @@ if(BUILD_TESTING)
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/perf_data.py"
                     "$<TARGET_FILE:etl2md>")
         set_tests_properties(integration.perf_data PROPERTIES TIMEOUT 45)
+        add_test(NAME integration.mcp_boundaries
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/mcp_boundaries.py"
+                    "$<TARGET_FILE:etl2md>")
+        set_tests_properties(integration.mcp_boundaries PROPERTIES TIMEOUT 45)
         if(ETL2MD_PORTABLE_USB_TEST_INDEX)
             add_test(NAME integration.portable_usb_index
                 COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/package_smoke.py"

@@ -53,7 +53,7 @@ jobs:
           cmake -E env "PATH=$env:SystemRoot\System32;$env:SystemRoot" $python `
             .github/scripts/run-ctest.py $ctest build/actions `
             core.query core.symbols integration.perf_data integration.perf_symbols `
-            integration.mcp_etl integration.mcp_cancel cli.help cli.version
+            integration.mcp_etl integration.mcp_cancel integration.mcp_boundaries cli.help cli.version
           cpack --config build/actions/CPackConfig.cmake -C Release -B build/actions/dist
 
       - name: Verify the ZIP and run the extracted executable without the toolchain
@@ -89,6 +89,7 @@ jobs:
           }
           Write-Output $version
           & $python tests/package_smoke.py $executables[0].FullName $trace
+          & $python tests/mcp_boundaries.py $executables[0].FullName
           & $python tests/perf_data.py $executables[0].FullName
           & $python tests/perf_symbols.py $executables[0].FullName `
             (Join-Path $llvmBin 'clang++.exe') (Join-Path $llvmBin 'llvm-symbolizer.exe') `
