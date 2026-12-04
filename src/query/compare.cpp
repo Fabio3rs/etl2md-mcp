@@ -802,6 +802,10 @@ Result<ComparePlan> prepare_compare(const CaptureSnapshot &baseline,
         return std::unexpected("INVALID_FILTER: I/O filters require an I/O query");
     }
     const auto io_view = spec.metric ? timeline_source_view(*spec.metric) : View::timeline;
+    if ((spec.baseline_disk_device || spec.candidate_disk_device) &&
+        (io_view != View::disk_io || !spec.baseline_disk_device || !spec.candidate_disk_device)) {
+        return std::unexpected("INVALID_FILTER: per-side disk devices require an explicit disk metric and both devices");
+    }
     if ((spec.filter.file_status && io_view != View::file_io) ||
         (spec.filter.disk_status && io_view != View::disk_io)) {
         return std::unexpected("INVALID_FILTER: I/O status selectors require an explicit matching metric");
@@ -887,11 +891,13 @@ Result<ComparePlan> prepare_compare(const CaptureSnapshot &baseline,
     left_filter.to_ns = plan.baseline_to;
     left_filter.path_exact = spec.baseline_path_exact;
     left_filter.fd = spec.baseline_fd;
+    left_filter.disk_device = spec.baseline_disk_device;
     auto right_filter = left_filter;
     right_filter.from_ns = plan.candidate_from;
     right_filter.to_ns = plan.candidate_to;
     right_filter.path_exact = spec.candidate_path_exact;
     right_filter.fd = spec.candidate_fd;
+    right_filter.disk_device = spec.candidate_disk_device;
     const bool both_sampled = baseline.profile_samples() != 0 &&
                               candidate.profile_samples() != 0;
     const bool compare_cpu_samples = cpu || spec.metric == TimelineMetric::cpu_samples ||

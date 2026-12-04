@@ -284,6 +284,8 @@ const Json &tools() {
                      {"candidate_path_exact", filter.at("properties").at("path_exact")},
                      {"baseline_fd", filter.at("properties").at("fd")},
                      {"candidate_fd", filter.at("properties").at("fd")},
+                     {"baseline_disk_device", filter.at("properties").at("disk_device")},
+                     {"candidate_disk_device", filter.at("properties").at("disk_device")},
                      {"baseline_usb_device", decimal_string},
                      {"candidate_usb_device", decimal_string},
                      {"baseline_usb_pipe", decimal_string},
@@ -3130,6 +3132,7 @@ class Session {
             {"baseline_tid", &spec.baseline_tid}, {"candidate_tid", &spec.candidate_tid},
             {"baseline_pid", &spec.baseline_pid}, {"candidate_pid", &spec.candidate_pid},
             {"baseline_fd", &spec.baseline_fd}, {"candidate_fd", &spec.candidate_fd},
+            {"baseline_disk_device", &spec.baseline_disk_device}, {"candidate_disk_device", &spec.candidate_disk_device},
             {"baseline_header_pid", &spec.baseline_header_pid}, {"candidate_header_pid", &spec.candidate_header_pid},
             {"baseline_mm_id", &spec.baseline_mm_id}, {"candidate_mm_id", &spec.candidate_mm_id},
             {"baseline_perf_event", &spec.baseline_perf_event},
@@ -3262,6 +3265,10 @@ class Session {
         if (spec.candidate_fd) {
             structured["candidate"]["fd"] = *spec.candidate_fd;
         }
+        if (spec.baseline_disk_device && spec.candidate_disk_device) {
+            structured["baseline"]["disk_device"] = *spec.baseline_disk_device;
+            structured["candidate"]["disk_device"] = *spec.candidate_disk_device;
+        }
         if (spec.baseline_swap_chain && spec.candidate_swap_chain) {
             structured["baseline"]["swap_chain"] = std::to_string(*spec.baseline_swap_chain);
             structured["candidate"]["swap_chain"] = std::to_string(*spec.candidate_swap_chain);
@@ -3308,6 +3315,7 @@ class Session {
                 followups.push_back(std::move(action));
             }
         };
+        const bool disk_detail = spec.baseline_disk_device.has_value();
         const auto add_evidence = [&](std::string_view handle, const CaptureSnapshot &snapshot, const auto &side,
                                       std::optional<std::uint32_t> measured_pid) {
             for (const auto &row : rows) {
@@ -3332,7 +3340,7 @@ class Session {
                                 "perf.stat.previous_event", "perf.stat.id", "perf.stat.cpu", "perf.stat.thread_index"};
                         }
                         add_followup(std::move(action));
-                        if (!spec.percentile && !spec.baseline_gpu_context && plan->stat_unit.empty()) {
+                        if (!spec.percentile && !disk_detail && !spec.baseline_gpu_context && plan->stat_unit.empty()) {
                             break;
                         }
                     }
@@ -3401,26 +3409,41 @@ class Session {
             add_usb_detail("baseline", rows.front().baseline);
             add_usb_detail("candidate", rows.front().candidate);
         }
-        if (!rows.empty() && (spec.baseline_path_exact || spec.baseline_fd)) {
-            const auto operation = timeline_file_latency(*spec.metric).value_or(
-                spec.metric == TimelineMetric::file_read_bytes ? FileOperationKind::read : FileOperationKind::write);
+        if (!rows.empty() && (disk_detail || spec.baseline_path_exact || spec.baseline_fd)) {
+            const auto view = disk_detail ? View::disk_io : View::file_io;
+            const auto metric = *spec.metric;
+            const auto disk_latency = timeline_disk_latency(metric);
             for (const auto name : {"baseline", "candidate"}) {
                 const auto &side = structured.at(name);
                 auto filter = args.value("filter", Json::object());
-                filter["operation"] = file_operation_name(operation);
-                for (const auto field : {"from_ns", "to_ns", "path_exact", "fd", "process", "thread"}) {
+                if (disk_detail) {
+                    filter["disk_operation"] = disk_operation_name(disk_latency.value_or(
+                        metric == TimelineMetric::disk_read_bytes ? DiskOperationKind::read : DiskOperationKind::write));
+                } else {
+                    filter["operation"] = file_operation_name(timeline_file_latency(metric).value_or(
+                        metric == TimelineMetric::file_read_bytes ? FileOperationKind::read : FileOperationKind::write));
+                }
+                for (const auto field : {"from_ns", "to_ns", "path_exact", "fd", "disk_device", "process", "thread"}) {
                     if (const auto value = side.find(field); value != side.end()) {
                         filter[field] = *value;
                     }
                 }
-                const auto sort = !spec.histogram_bounds.empty() && !spec.percentile ? "bytes_desc" : "duration_desc";
-                Json arguments = {{"capture", side.at("capture")}, {"view", "file.io"},
-                    {"filter", std::move(filter)}, {"sort", sort}, {"limit", 5}, {"max_bytes", spec.max_bytes}};
+                const bool by_bytes = disk_detail ? !disk_latency : !spec.histogram_bounds.empty() && !spec.percentile;
+                if (disk_detail) {
+                    const auto &snapshot = std::string_view(name) == "baseline" ? left : right;
+                    if (!query_view_available(snapshot, view)) {
+                        continue;
+                    }
+                }
+                Json arguments = {{"capture", side.at("capture")}, {"view", view_name(view)},
+                    {"filter", std::move(filter)}, {"sort", by_bytes ? "bytes_desc" : "duration_desc"},
+                    {"limit", 5}, {"max_bytes", spec.max_bytes}};
                 if (spec.max_tokens) {
                     arguments["max_tokens"] = *spec.max_tokens;
                 }
                 add_followup({{"tool", "query"}, {"arguments", std::move(arguments)},
-                              {"description", "Show file requests in this comparison scope."}});
+                              {"description", disk_detail ? "Show disk completions in this comparison scope."
+                                                          : "Show file requests in this comparison scope."}});
             }
         }
         structured["followups"] = std::move(followups);

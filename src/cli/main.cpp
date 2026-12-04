@@ -523,6 +523,12 @@ Result<void> compare_command(std::span<const std::string> args) {
                 return std::unexpected(descriptor.error());
             }
             (option == "--baseline-fd" ? spec.baseline_fd : spec.candidate_fd) = *descriptor;
+        } else if (option == "--baseline-disk-device" || option == "--candidate-disk-device") {
+            const auto device = decimal<std::uint32_t>(value);
+            if (!device) {
+                return std::unexpected(device.error());
+            }
+            (option == "--baseline-disk-device" ? spec.baseline_disk_device : spec.candidate_disk_device) = *device;
         } else if (option == "--baseline-pid" || option == "--candidate-pid") {
             const auto number = decimal<std::uint32_t>(value);
             if (!number) {
@@ -722,6 +728,7 @@ int cli(std::span<const std::string> args) {
                "         [--baseline-pid N --candidate-pid N] (Windows memory)\n"
                "         [--baseline-usb-device N --candidate-usb-device N]\n"
                "         [--baseline-usb-pipe N --candidate-usb-pipe N] (USB latency, with both devices)\n"
+               "         [--baseline-disk-device N --candidate-disk-device N] (disk metrics)\n"
                "         [--baseline-swap-chain N --candidate-swap-chain N] (DXGI Present intervals)\n"
                "         [--baseline-header-pid N --candidate-header-pid N] (futex waits, DXGI or DXGK DMA)\n"
                "         [--baseline-gpu-context N --candidate-gpu-context N] (DXGK render submission contexts)\n"

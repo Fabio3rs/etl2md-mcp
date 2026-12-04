@@ -21,6 +21,7 @@ struct CompareSpec {
     std::optional<std::uint32_t> baseline_pid, candidate_pid;
     std::optional<std::string> baseline_path_exact, candidate_path_exact;
     std::optional<std::uint32_t> baseline_fd, candidate_fd;
+    std::optional<std::uint32_t> baseline_disk_device, candidate_disk_device;
     std::optional<std::uint64_t> baseline_usb_device, candidate_usb_device;
     std::optional<std::uint64_t> baseline_usb_pipe, candidate_usb_pipe;
     std::optional<std::uint32_t> baseline_header_pid, candidate_header_pid;

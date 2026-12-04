@@ -271,6 +271,13 @@ Result<MarkdownPage> render_compare_markdown(const CaptureSnapshot &baseline,
     };
     file_scope("Baseline", spec.baseline_path_exact, spec.baseline_fd);
     file_scope("Candidate", spec.candidate_path_exact, spec.candidate_fd);
+    if (spec.baseline_disk_device && spec.candidate_disk_device) {
+        text += "Baseline disk device: ";
+        append_number(text, *spec.baseline_disk_device);
+        text += " | Candidate disk device: ";
+        append_number(text, *spec.candidate_disk_device);
+        text += '\n';
+    }
     if (spec.metric && timeline_is_usb(*spec.metric)) {
         text += spec.metric == TimelineMetric::usb_completion_interval_ns
             ? "USB scope: intervals use consecutive selected completions on the same pipe; the later completion selects the window.\n"

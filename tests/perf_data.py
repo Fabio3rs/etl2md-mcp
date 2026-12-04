@@ -392,14 +392,17 @@ def rss_fixture(endian):
     return trace_fixture(endian, "kmem", (("rss_stat", fields),), records, include_tid=True)
 
 
-def block_fixture(endian):
+def block_fixture(endian, second_device=False):
     def records(record, pack):
         device = (8 << 20) + 48
-        return b"".join(record(7, 100 + i, pack("H2xIIi4s", 101, device, sectors,
+        completions = b"".join(record(7, 100 + i, pack("H2xIIi4s", 101, device, sectors,
                                                error, flags))
                         for i, (sectors, error, flags) in enumerate(
                             ((8, 0, b"R"), (8, -5, b"W"), (16, 0, b"FW"),
                              (2, 0, b"FD"), (0, 0, b"F"))))
+        if second_device:
+            completions += record(7, 106, pack("H2xIIi4s", 101, device + 16, 8, 0, b"W"))
+        return completions
 
     fields = (("unsigned int dev", 0), ("unsigned int nr_sector", 0), "error",
               ("char rwbs[4]", 1))
@@ -1412,6 +1415,18 @@ def main(exe):
         block_index = root / "block.etli"
         output("index", block_trace, "--out", block_index)
         assert output("query", block_index, "--view", "disk.io", "--sort", "bytes_desc") == disk
+        two_devices = root / "two-devices.perf.data"
+        two_devices.write_bytes(block_fixture(">", second_device=True))
+        first_device, second_device = (8 << 20) + 48, (8 << 20) + 64
+        disk_device_args = ("--baseline-disk-device", str(first_device),
+                            "--candidate-disk-device", str(second_device))
+        comparison_args = (*disk_device_args, "--metric", "disk.write.bytes", "--disk-status", "success")
+        scoped_disks = output("compare", two_devices, two_devices, *comparison_args)
+        assert f"Baseline disk device: {first_device} | Candidate disk device: {second_device}" in scoped_disks
+        assert "| Disk write bytes | 8192 (1/1 observed) | 4096 (1/1 observed) | -4096 |" in scoped_disks
+        for invalid in (disk_device_args, (*disk_device_args, "--metric", "file.write.bytes"),
+                        (*disk_device_args[:2], "--metric", "disk.write.bytes")):
+            assert b"INVALID_FILTER" in invoke("compare", two_devices, two_devices, *invalid).stderr
 
         with subprocess.Popen([exe, "mcp", "--stdio", "--input-root", root,
                                "--output-root", artifacts], stdin=subprocess.PIPE,
@@ -2415,6 +2430,25 @@ def main(exe):
                 rpc_disk = tool("query", capture=handle, view="disk.io",
                                 filter={"disk_operation": "write", "disk_status": "failed"})
                 assert re.sub(r"^Artifact: .+\n", "", rpc_disk, flags=re.M) == failed_disk
+                tool("close_capture", capture=handle)
+                opened_disks = tool("open_capture", path=two_devices.name)
+                handle = re.search(r"^Capture: (C\d+)$", opened_disks, re.M)[1]
+                comparison = tool_result("compare", baseline=handle, candidate=handle, view="overview",
+                                         metric="disk.write.bytes", filter={"disk_status": "success"},
+                                         baseline_disk_device=first_device,
+                                         candidate_disk_device=second_device, include_rows=True)
+                assert re.sub(r"^Artifact: .+\n", "", comparison["content"][0]["text"], flags=re.M) == scoped_disks
+                info = comparison["structuredContent"]
+                assert info["baseline"]["disk_device"] == first_device
+                assert info["candidate"]["disk_device"] == second_device
+                details = [step["arguments"] for step in info["followups"] if step["tool"] == "query"]
+                assert [action["filter"]["disk_device"] for action in details] == [first_device, second_device]
+                for action, transferred in zip(details, (8192, 4096)):
+                    assert action["filter"]["disk_status"] == "success"
+                    assert action["filter"]["disk_operation"] == "write"
+                    report = tool("query", **action)
+                    assert f"Written bytes: {transferred}" in report
+                    assert "Selected disk completions: 1" in report
                 tool("close_capture", capture=handle)
                 server.stdin.close()
                 assert server.wait(timeout=10) == 0
