@@ -53,10 +53,20 @@ add_library(etl2md_core STATIC
     src/analysis/usb.cpp
     src/analysis/stack.cpp
     src/backends/perf/read.cpp
+    src/backends/perf/counters.cpp
+    src/backends/perf/decoder.cpp
     src/backends/perf/elf.cpp
+    src/backends/perf/features.cpp
+    src/backends/perf/file.cpp
+    src/backends/perf/metadata.cpp
+    src/backends/perf/properties.cpp
+    src/backends/perf/records.cpp
+    src/backends/perf/samples.cpp
+    src/backends/perf/stat.cpp
     src/backends/perf/symbolizer_process.cpp
     src/backends/perf/symbols.cpp
     src/backends/perf/trace_format.cpp
+    src/backends/perf/tracepoints.cpp
     src/core/capture.cpp
     src/core/index.cpp
     src/core/open_capture.cpp
