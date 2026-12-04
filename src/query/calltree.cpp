@@ -13,8 +13,10 @@ constexpr std::size_t max_nodes = 65'536;
 
 Result<CallTree> build_calltree(const StackIndex &stacks,
                                 std::span<const PathSamples> frequencies,
-                                std::size_t max_depth, std::stop_token stop) {
+                                std::size_t max_depth, std::stop_token stop, QuerySort sort) {
     CallTree tree;
+    const bool weighted = calltree_sorts_by_period(sort);
+    const bool own = sort == QuerySort::self_desc || sort == QuerySort::self_period_desc;
     std::vector<CallTreeRow> nodes;
     std::map<std::tuple<std::uint32_t, StackScope, std::uint64_t>,
              std::uint32_t>
@@ -49,8 +51,24 @@ Result<CallTree> build_calltree(const StackIndex &stacks,
             }
             auto &node = nodes[entry->second - 1];
             node.inclusive += samples.count;
+            if (weighted) {
+                if (!own && node.inclusive_period.known == 0 && samples.period.known) {
+                    node.evidence = samples.first_period_sample;
+                    node.stack = samples.stack;
+                }
+                node.inclusive_period.sum += samples.period.sum;
+                node.inclusive_period.known += samples.period.known;
+            }
             if (depth + 1 == path.frames.size()) {
+                if (own && (node.self == 0 || (weighted && node.self_period.known == 0 && samples.period.known))) {
+                    node.evidence = samples.first_period_sample ? samples.first_period_sample : samples.first_sample;
+                    node.stack = samples.stack;
+                }
                 node.self += samples.count;
+                if (weighted) {
+                    node.self_period.sum += samples.period.sum;
+                    node.self_period.known += samples.period.known;
+                }
             }
             parent = node.id;
         }
@@ -60,13 +78,23 @@ Result<CallTree> build_calltree(const StackIndex &stacks,
         children[node.parent].push_back(node.id);
     }
     tree.rows.reserve(nodes.size());
+    const auto rank = [&](const CallTreeRow &row) -> std::optional<std::uint64_t> {
+        const auto count = own ? row.self : row.inclusive;
+        if (!weighted) {
+            return count;
+        }
+        const auto &period = own ? row.self_period : row.inclusive_period;
+        return period.known || count == 0 ? std::optional(period.sum) : std::nullopt;
+    };
     const auto append = [&](auto &&self, std::uint32_t parent) -> void {
         auto &group = children[parent];
         std::ranges::sort(group, [&](auto lhs, auto rhs) {
             const auto &a = nodes[lhs - 1];
             const auto &b = nodes[rhs - 1];
-            if (a.inclusive != b.inclusive) {
-                return a.inclusive > b.inclusive;
+            const auto a_value = rank(a);
+            const auto b_value = rank(b);
+            if (a_value != b_value) {
+                return a_value > b_value;
             }
             return std::tie(a.scope, a.address) < std::tie(b.scope, b.address);
         });

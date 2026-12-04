@@ -36,6 +36,7 @@ bool offcpu_available(const CaptureSnapshot &capture) {
 Result<void> populate_offcpu(const CaptureSnapshot &capture, const QuerySpec &spec,
                              QueryResult &result, std::stop_token stop) {
     const bool tree = spec.view == View::offcpu_calltree;
+    const bool own = spec.sort == QuerySort::self_desc;
     const auto intervals = capture.scheduler().ready_intervals();
     const auto from = spec.filter.from_ns.value_or(0);
     const auto to = spec.filter.to_ns.value_or(unknown_time);
@@ -122,6 +123,9 @@ Result<void> populate_offcpu(const CaptureSnapshot &capture, const QuerySpec &sp
             auto &node = nodes[entry->second - 1];
             add_weight(node.inclusive, weight);
             if (depth + 1 == path->frames.size()) {
+                if (own && node.self.intervals == 0) {
+                    node.evidence = evidence;
+                }
                 add_weight(node.self, weight);
             }
             parent = node.id;
@@ -135,9 +139,11 @@ Result<void> populate_offcpu(const CaptureSnapshot &capture, const QuerySpec &sp
             result.items.emplace_back(row);
         }
     };
-    const auto order = [](const OffcpuRow &a, const OffcpuRow &b) {
-        if (a.inclusive.total_ns() != b.inclusive.total_ns()) {
-            return a.inclusive.total_ns() > b.inclusive.total_ns();
+    const auto order = [&](const OffcpuRow &a, const OffcpuRow &b) {
+        const auto a_time = (own ? a.self : a.inclusive).total_ns();
+        const auto b_time = (own ? b.self : b.inclusive).total_ns();
+        if (a_time != b_time) {
+            return a_time > b_time;
         }
         return std::tie(a.scope, a.location, a.address, a.evidence.start) <
                std::tie(b.scope, b.location, b.address, b.evidence.start);

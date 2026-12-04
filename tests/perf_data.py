@@ -10,7 +10,7 @@ import tempfile
 from pathlib import Path
 
 
-def fixture(endian, target=100, attr_flags=(), config_extensions=(0, 0, 0)):
+def fixture(endian, target=100, attr_flags=(), config_extensions=(0, 0, 0), nested_hotspot=False):
     def pack(fmt, *values):
         return struct.pack(endian + fmt, *values)
 
@@ -32,8 +32,11 @@ def fixture(endian, target=100, attr_flags=(), config_extensions=(0, 0, 0)):
 
     def sample(identifier, tick, address, period):
         if identifier == 7:  # Identifier first, CPU and callchain present.
-            return record(9, pack("QQIIQIIQQQQ", 7, address, 12, 12, tick,
-                                  1, 0, period, 2, 2**64 - 512, address))
+            frames = (2**64 - 512, address)
+            if nested_hotspot and address == 0x1020:
+                frames += (0x1040,)
+            return record(9, pack(f"QQIIQIIQQ{len(frames)}Q", 7, address, 12, 12, tick,
+                                  1, 0, period, len(frames), *frames))
         # A different attribute carries its ID after IP, TID and timestamp.
         return record(9, pack("QIIQQ", address, 12, 12, tick, identifier))
 
@@ -719,6 +722,27 @@ def main(exe):
             assert not cursor and observed == expected, (sort, observed, expected)
         stack = output("query", path, "--view", "cpu.calltree", "--perf-event", "1")
         assert "0x1010" in stack and "0x1020" in stack, stack
+        tree_args = ("--view", "cpu.calltree", "--perf-event", "1")
+        weighted_tree = output("query", path, *tree_args, "--sort", "period_desc")
+        assert "Known periods among samples with stacks: 3/3 | Period unit: ns" in weighted_tree
+        assert weighted_tree.index("0x1010") < weighted_tree.index("0x1020")
+        assert "| 1 | 1 | 9007199254740993 | 1 | 9007199254740993 | 1 | E2 |" in weighted_tree
+        assert "| 2 | 2 | 12 | 2 | 12 | 2 |" in weighted_tree
+        assert stack.index("0x1020") < stack.index("0x1010")
+        assert b"INVALID_FILTER" in invoke("query", path, "--view", "cpu.calltree",
+                                           "--sort", "self_period_desc").stderr
+        tree_page = output("query", path, *tree_args, "--sort", "self_period_desc", "--limit", "1")
+        tree_cursor = re.search(r"^Next cursor: (.+)$", tree_page, re.M)[1]
+        assert "0x1010" in tree_page and "0x1020" not in tree_page
+        assert b"INVALID_CURSOR" in invoke("query", path, *tree_args, "--sort",
+                                           "self_desc", "--cursor", tree_cursor).stderr
+        assert "0x1020" in output("query", path, *tree_args, "--sort", "self_period_desc", "--cursor", tree_cursor)
+        nested_tree = root / "tree-siblings.data"
+        nested_tree.write_bytes(fixture("<", nested_hotspot=True))
+        inclusive = output("query", nested_tree, *tree_args, "--sort", "inclusive_desc")
+        own = output("query", nested_tree, *tree_args, "--sort", "self_desc")
+        assert inclusive.index("0x1040") < inclusive.index("0x1020") < inclusive.index("0x1010")
+        assert own.index("0x1010") < own.index("0x1040") < own.index("0x1020")
         summary = output("compare", path, path, "--view", "overview", "--perf-event", "1")
         assert "| CPU samples | 3 | 3 | 0 |" in summary, summary
         varying_rate = root / "varying-rate.data"
@@ -837,6 +861,8 @@ def main(exe):
         assert "Matched: 1" in output("query", blocked_trace, "--view", "offcpu.hotspots",
                                      "--from-ns", "150", "--to-ns", "151")
         offcpu_tree = output("query", blocked_trace, "--view", "offcpu.calltree", "--tid", "12")
+        offcpu_own = output("query", blocked_trace, "--view", "offcpu.calltree", "--tid", "12", "--sort", "self_desc")
+        assert "Sort: self_desc" in offcpu_own and "Self (ns)" in offcpu_own
         assert "| 1 | 0 | 0 |" in offcpu_tree and "| 2 | 1 | 1 |" in offcpu_tree
         assert "| 150 | 0 | 100 | 50 |" in offcpu_tree and "| 150 | 150 | 100 | 50 |" in offcpu_tree
         prefix_tree = output("query", blocked_trace, "--view", "offcpu.calltree", "--tid", "12", "--max-depth", "1")
@@ -1551,6 +1577,13 @@ def main(exe):
                 tool("close_capture", capture=right)
                 opened = tool("open_capture", path=path.name)
                 handle = re.search(r"^Capture: (C\d+)$", opened, re.M)[1]
+                calltree = tool_result("describe", capture=handle, view="cpu.calltree")["structuredContent"]
+                assert {"period_desc", "self_period_desc", "inclusive_desc", "self_desc"} <= set(calltree["sort"])
+                perf_tree = tool_result("query", capture=handle, view="cpu.calltree",
+                                        filter={"perf_event": 1}, sort="period_desc")
+                assert re.sub(r"^Artifact: .+\n", "", perf_tree["content"][0]["text"], flags=re.M) == weighted_tree
+                assert any(step["arguments"].get("id") == "E2"
+                           for step in perf_tree["structuredContent"]["followups"])
                 metric_catalog = tool_result("describe", capture=handle, view="perf.metrics")["structuredContent"]
                 assert metric_catalog["perf_event_count"] == 2 and "perf_events" not in metric_catalog
                 [catalog_action] = metric_catalog["followups"]

@@ -50,7 +50,10 @@ enum class QuerySort {
     count_desc,
     p99_asc,
     p99_desc,
-    time_desc
+    time_desc,
+    inclusive_desc,
+    self_desc,
+    self_period_desc
 };
 
 enum class GroupSortField : std::uint8_t {
@@ -206,6 +209,12 @@ struct StackFrameRow {
     std::size_t index{};
 };
 
+struct CallTreePeriod {
+    std::uint64_t sum{};
+    std::size_t known{};
+    bool operator==(const CallTreePeriod &) const = default;
+};
+
 struct CallTreeRow {
     std::uint64_t address{};
     StackScope scope;
@@ -216,6 +225,7 @@ struct CallTreeRow {
     std::uint32_t id{};
     std::uint32_t parent{};
     std::size_t depth{};
+    CallTreePeriod inclusive_period{}, self_period{};
     bool operator==(const CallTreeRow &) const = default;
 };
 

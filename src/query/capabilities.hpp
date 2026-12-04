@@ -16,7 +16,8 @@ inline constexpr std::array query_views{
 inline constexpr std::array legacy_query_sorts{
     QuerySort::native, QuerySort::time_asc, QuerySort::time_desc, QuerySort::duration_desc,
     QuerySort::bytes_desc, QuerySort::period_desc, QuerySort::count_asc,
-    QuerySort::count_desc, QuerySort::p99_asc, QuerySort::p99_desc};
+    QuerySort::count_desc, QuerySort::p99_asc, QuerySort::p99_desc,
+    QuerySort::inclusive_desc, QuerySort::self_desc, QuerySort::self_period_desc};
 
 struct ViewCapabilities {
     bool available{};

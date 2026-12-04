@@ -710,6 +710,8 @@ int cli(std::span<const std::string> args) {
                "[--distinct-by FIELD] "
                "(see describe for supported dimensions)\n"
                "         [--sort FIELD:asc,FIELD:desc] (groups or timeline)\n"
+               "         [--sort inclusive_desc|self_desc] (call trees)\n"
+               "         [--sort period_desc|self_period_desc] (perf CPU call trees)\n"
                "         [--metrics NAME[,NAME...]] (groups or timeline)\n"
                "         [--bucket-alignment capture|selection] (timeline)\n"
                "         [--histogram-bounds N[,N...]] (timeline; inclusive upper bounds in metric units)\n"

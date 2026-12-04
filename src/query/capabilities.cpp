@@ -96,7 +96,18 @@ bool query_sort_supported(const CaptureSnapshot &capture, View view,
         return view == View::scheduler_ready || view == View::scheduler_blocked || view == View::offcpu_hotspots ||
             (io && (!grouped || !disk_without_duration));
     case QuerySort::bytes_desc: return io;
-    case QuerySort::period_desc: return perf && view == View::cpu_hotspots;
+    case QuerySort::period_desc:
+        if (perf && view == View::cpu_hotspots) {
+            return true;
+        }
+        [[fallthrough]];
+    case QuerySort::self_period_desc:
+        return perf && view == View::cpu_calltree && !grouped &&
+            std::ranges::any_of(capture.metadata().perf_metrics,
+                                [](const auto &metric) { return metric.samples && metric.has_period(); });
+    case QuerySort::inclusive_desc:
+    case QuerySort::self_desc:
+        return !grouped && (view == View::cpu_calltree || view == View::offcpu_calltree);
     case QuerySort::count_asc:
     case QuerySort::count_desc: return grouped;
     case QuerySort::p99_asc:
@@ -238,7 +249,7 @@ ViewCapabilities query_view_capabilities(const CaptureSnapshot &capture, View vi
             result.filters.push_back("function_rva");
         }
         result.metrics = {"samples"};
-        if (view == View::cpu_hotspots && std::ranges::any_of(capture.metadata().perf_metrics,
+        if ((view == View::cpu_hotspots || view == View::cpu_calltree) && std::ranges::any_of(capture.metadata().perf_metrics,
                 [](const auto &metric) { return metric.samples != 0 && metric.has_period(); })) {
             result.metrics.push_back("sampled_period");
         }

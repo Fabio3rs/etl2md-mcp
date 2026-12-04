@@ -231,6 +231,9 @@ GroupSortKey legacy_sort_key(QuerySort sort) {
     case QuerySort::duration_desc: return {max, SortOrder::desc};
     case QuerySort::p99_asc: return {p99, SortOrder::asc};
     case QuerySort::p99_desc: return {p99, SortOrder::desc};
+    case QuerySort::inclusive_desc:
+    case QuerySort::self_desc:
+    case QuerySort::self_period_desc: break;
     }
     return {};
 }

@@ -309,6 +309,12 @@ std::string_view query_sort_name(QuerySort sort) {
         return "p99_asc";
     case QuerySort::p99_desc:
         return "p99_desc";
+    case QuerySort::inclusive_desc:
+        return "inclusive_desc";
+    case QuerySort::self_desc:
+        return "self_desc";
+    case QuerySort::self_period_desc:
+        return "self_period_desc";
     }
     return {};
 }
@@ -1444,10 +1450,17 @@ Result<QueryResult> QueryExecution::run(const CaptureSnapshot &capture,
         return std::unexpected(
             "INVALID_ARGUMENT: duration_stats requires grouped I/O with duration support");
     }
+    const bool weighted_tree = spec.view == View::cpu_calltree && calltree_sorts_by_period(spec.sort);
     const bool period_sort = group_sorts_by_period(spec);
-    if (period_sort && (!perf || spec.view != View::cpu_hotspots)) {
+    if (period_sort && (!perf || (spec.view != View::cpu_hotspots && !weighted_tree))) {
         return std::unexpected(
-            "INVALID_ARGUMENT: period_desc requires perf cpu.hotspots");
+            "INVALID_ARGUMENT: period_desc requires a perf CPU ranking or call tree");
+    }
+    if (weighted_tree && filter.perf_event) {
+        const auto *metric = capture.perf_metric(*filter.perf_event);
+        if (!metric->samples || !metric->has_period()) {
+            return std::unexpected("INVALID_FILTER: select a sampled perf event with periods for the call tree");
+        }
     }
     if (const auto valid = validate_groups(capture, spec); !valid) {
         return std::unexpected(valid.error());
@@ -2255,6 +2268,17 @@ Result<QueryResult> QueryExecution::run(const CaptureSnapshot &capture,
                                              .first_sample = event.sequence})
                     .first->second;
             ++frequency.count;
+            if (weighted_tree) {
+                const auto period = capture.perf_period(event);
+                if (const auto added = add_period(period); !added) {
+                    return std::unexpected(added.error());
+                }
+                if (period && frequency.period.known == 0) {
+                    frequency.first_period_sample = event.sequence;
+                }
+                frequency.period.sum += period.value_or(0);
+                frequency.period.known += period.has_value();
+            }
         }
         return {};
     };
@@ -2281,7 +2305,7 @@ Result<QueryResult> QueryExecution::run(const CaptureSnapshot &capture,
         for (const auto &entry : frequencies) {
             paths.push_back(entry.second);
         }
-        const auto tree = build_calltree(stacks, paths, spec.max_depth, stop);
+        const auto tree = build_calltree(stacks, paths, spec.max_depth, stop, spec.sort);
         if (!tree) {
             return std::unexpected(tree.error());
         }

@@ -1,4 +1,5 @@
 #include "markdown_parts.hpp"
+#include "../query/calltree.hpp"
 #include "../query/capabilities.hpp"
 #include "../query/grouping.hpp"
 #include "../query/projection.hpp"
@@ -994,9 +995,34 @@ void append_header(std::string &text, const CaptureSnapshot &capture,
                 "samples.\n"
                 "Depth-limited samples: ";
         append_number(text, result.depth_limited_samples);
-        text += "\n\n| Node | Parent | Depth | Scope | Address | Inclusive | "
-                "Self | Evidence | Stack |\n"
-                "|---:|---:|---:|---|---|---:|---:|---|---|\n";
+        if (calltree_sorts_by_period(spec.sort)) {
+            const auto &metrics = capture.metadata().perf_metrics;
+            const auto *metric = spec.filter.perf_event ? capture.perf_metric(*spec.filter.perf_event) : nullptr;
+            if (!metric) {
+                const auto sampled = std::ranges::find_if(metrics, [](const auto &entry) { return entry.samples != 0; });
+                if (sampled != metrics.end()) {
+                    metric = &*sampled;
+                }
+            }
+            text += "\nKnown periods among samples with stacks: ";
+            append_number(text, result.known_period_samples);
+            text += '/';
+            append_number(text, result.samples_with_stacks);
+            if (metric) {
+                text += " | Period unit: ";
+                text += metric->period_unit();
+            }
+            text += ". Period sums use known weights only.";
+        }
+        text += "\n\n| Node | Parent | Depth | Scope | Address | Inclusive | Self |";
+        if (calltree_sorts_by_period(spec.sort)) {
+            text += " Inclusive period | Known inclusive periods | Self period | Known self periods |";
+        }
+        text += " Evidence | Stack |\n|---:|---:|---:|---|---|---:|---:|";
+        if (calltree_sorts_by_period(spec.sort)) {
+            text += "---:|---:|---:|---:|";
+        }
+        text += "---|---|\n";
         break;
     case View::offcpu_hotspots:
     case View::offcpu_calltree: {
@@ -2088,6 +2114,18 @@ void append_row(std::string &row, const QueryItem &item, const QueryResult &resu
         append_address(row, node->address);
         cell(node->inclusive);
         cell(node->self);
+        if (calltree_sorts_by_period(spec.sort)) {
+            const auto period = [&](const CallTreePeriod &weight, std::size_t count) {
+                if (count == 0 || weight.known) {
+                    cell(weight.sum);
+                } else {
+                    row += " | N/A";
+                }
+                cell(weight.known);
+            };
+            period(node->inclusive_period, node->inclusive);
+            period(node->self_period, node->self);
+        }
         row += " | ";
         append_identity(row, 'E', node->evidence);
         row += " | ";
