@@ -130,6 +130,9 @@ Result<void> set_filter(EventFilter &filter, std::string_view name,
     if (name == "event_id") {
         return set(filter.event_id);
     }
+    if (name == "perf_event") {
+        return set(filter.perf_event);
+    }
     if (name == "level") {
         return set(filter.level);
     }
@@ -140,15 +143,43 @@ Result<void> set_filter(EventFilter &filter, std::string_view name,
         filter.text = value;
         return {};
     }
+    if (name == "path_exact") {
+        filter.path_exact = value;
+        return {};
+    }
     if (name == "path") {
         filter.path = value;
         return {};
+    }
+    if (name == "fd") {
+        return set(filter.fd);
+    }
+    if (name == "disk_device") {
+        return set(filter.disk_device);
+    }
+    if (name == "disk_operation") {
+        for (const auto kind : {DiskOperationKind::read, DiskOperationKind::write, DiskOperationKind::flush}) {
+            if (value == disk_operation_name(kind)) {
+                filter.disk_operation = kind;
+                return {};
+            }
+        }
+        return std::unexpected("INVALID_FILTER: disk_operation accepts read, write or flush");
     }
     if (name == "usb_device") {
         return set(filter.usb_device);
     }
     if (name == "usb_pipe") {
         return set(filter.usb_pipe);
+    }
+    if (name == "usb_provider") {
+        for (const auto provider : {UsbProvider::ucx, UsbProvider::usbport}) {
+            if (value == usb_provider_name(provider)) {
+                filter.usb_provider = provider;
+                return {};
+            }
+        }
+        return std::unexpected("INVALID_FILTER: usb_provider accepts ucx or usbport");
     }
     if (name == "usb_transfer") {
         for (const auto kind :
@@ -170,17 +201,33 @@ Result<void> set_filter(EventFilter &filter, std::string_view name,
         filter.usb_failed = value == "failed";
         return {};
     }
-    if (name == "operation") {
-        if (value != "read" && value != "write") {
-            return std::unexpected(
-                "INVALID_FILTER: operation accepts read or write");
+    if (name == "file_status" || name == "disk_status") {
+        for (const auto status : {IoStatus::success, IoStatus::failed, IoStatus::unknown}) {
+            if (value == io_status_name(status)) {
+                (name == "file_status" ? filter.file_status : filter.disk_status) = status;
+                return {};
+            }
         }
-        filter.file_write = value == "write";
-        return {};
+        return std::unexpected("INVALID_FILTER: " + std::string(name) +
+                               " accepts success, failed or unknown");
+    }
+    if (name == "operation") {
+        for (const auto kind : {FileOperationKind::read, FileOperationKind::write,
+                               FileOperationKind::sync}) {
+            if (value == file_operation_name(kind)) {
+                filter.file_operation = kind;
+                return {};
+            }
+        }
+        return std::unexpected(
+            "INVALID_FILTER: operation accepts read, write or sync");
     }
     if (name == "symbol") {
         filter.symbol = value;
         return {};
+    }
+    if (name == "function_rva") {
+        return set(filter.function_rva);
     }
     return std::unexpected("INVALID_FILTER: unsupported filter " +
                            std::string(name));

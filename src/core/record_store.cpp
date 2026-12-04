@@ -7,10 +7,16 @@
 #endif
 #include <windows.h>
 
-#include <filesystem>
 #include <random>
+#else
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#include <cstdlib>
 #endif
 
+#include <filesystem>
 #include <stdexcept>
 
 namespace etl2md {
@@ -60,6 +66,29 @@ struct DiskBuffer::Impl {
             CloseHandle(file);
         }
     }
+#else
+    int file{-1};
+
+    bool open() {
+        auto name =
+            (std::filesystem::temp_directory_path() / "etl2md-spill-XXXXXX")
+                .string();
+        file = mkstemp(name.data());
+        if (file == -1) {
+            return false;
+        }
+        const auto unlinked = unlink(name.c_str()) == 0;
+        return unlinked && fcntl(file, F_SETFD, FD_CLOEXEC) != -1;
+    }
+
+    ~Impl() {
+        if (data) {
+            munmap(data, capacity);
+        }
+        if (file != -1) {
+            close(file);
+        }
+    }
 #endif
 };
 
@@ -88,7 +117,6 @@ void DiskBuffer::reserve(std::size_t bytes) {
     if (bytes > disk_event_bytes) {
         throw std::length_error("BUDGET_EXCEEDED: mapped record limit");
     }
-#ifdef _WIN32
     if (!mapping_) {
         auto mapping = std::make_unique<Impl>();
         if (!mapping->open()) {
@@ -98,6 +126,7 @@ void DiskBuffer::reserve(std::size_t bytes) {
         mapping_ = std::move(mapping);
     }
     auto &mapping = *mapping_;
+#ifdef _WIN32
     mapping.unmap();
     mapping.section = CreateFileMappingW(mapping.file, nullptr, PAGE_READWRITE,
                                          0, static_cast<DWORD>(bytes), nullptr);
@@ -109,11 +138,29 @@ void DiskBuffer::reserve(std::size_t bytes) {
         throw std::runtime_error(
             "SPILL_IO: could not map temporary event storage");
     }
-    mapping.capacity = bytes;
 #else
-    throw std::runtime_error(
-        "SPILL_UNAVAILABLE: disk-backed events require Windows");
+#ifdef __linux__
+    // Reserve the newly mapped region against disk quotas before writing it.
+    if (posix_fallocate(mapping.file, static_cast<off_t>(mapping.capacity),
+                        static_cast<off_t>(bytes - mapping.capacity)) != 0) {
+#else
+    if (ftruncate(mapping.file, static_cast<off_t>(bytes)) != 0) {
 #endif
+        throw std::runtime_error(
+            "SPILL_IO: could not grow temporary event storage");
+    }
+    auto *const next = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED,
+                            mapping.file, 0);
+    if (next == MAP_FAILED) {
+        throw std::runtime_error(
+            "SPILL_IO: could not map temporary event storage");
+    }
+    if (mapping.data) {
+        munmap(mapping.data, mapping.capacity);
+    }
+    mapping.data = static_cast<std::byte *>(next);
+#endif
+    mapping.capacity = bytes;
 }
 
 } // namespace etl2md

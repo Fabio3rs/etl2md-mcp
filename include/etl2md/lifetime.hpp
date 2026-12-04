@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <compare>
 #include <cstddef>
 #include <cstdint>
@@ -67,19 +68,31 @@ decode_lifetime_prefix(EntityKind kind, unsigned version, unsigned opcode,
 
 class LifetimeIndex {
   public:
+    class LookupCache {
+        friend class LifetimeIndex;
+        std::array<std::uint32_t, 16> processes_{}, threads_{};
+    };
+
     explicit LifetimeIndex(std::vector<LifetimeRecord> records = {});
     [[nodiscard]] std::span<const Lifetime> lifetimes(EntityKind kind) const;
     [[nodiscard]] const Lifetime *by_id(EntityKind kind,
                                         std::uint32_t id) const;
     [[nodiscard]] std::uint32_t at(EntityKind kind, std::uint32_t os_id,
                                    EventTime time) const;
+    [[nodiscard]] std::uint32_t at(EntityKind kind, std::uint32_t os_id,
+                                   EventTime time, LookupCache &cache) const;
     [[nodiscard]] std::optional<EventContext>
     evidence(std::uint64_t sequence) const;
 
   private:
+    // Most search comparisons can decide from the OS ID alone.
+    struct Lookup {
+        std::uint32_t os_id;
+        std::uint32_t instance;
+    };
     struct Catalog {
         std::vector<Lifetime> items;
-        std::vector<std::uint32_t> by_os_id;
+        std::vector<Lookup> by_os_id;
     };
     struct Evidence {
         std::uint64_t sequence{};

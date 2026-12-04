@@ -6,6 +6,9 @@ namespace etl2md {
 
 [[nodiscard]] std::uint64_t capture_end(const CaptureSnapshot &capture);
 
+[[nodiscard]] Result<void> validate_histogram(TimelineMetric metric,
+                                              std::span<const std::uint64_t> bounds);
+
 [[nodiscard]] Result<void> populate_timeline(const CaptureSnapshot &capture,
                                              const QuerySpec &spec,
                                              QueryResult &result,

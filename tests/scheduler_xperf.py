@@ -22,7 +22,9 @@ def main(etl2md, xperf, trace):
         previous = {}
         expected = []
         expected_ready = []
+        expected_blocked = []
         pending = blocked = left_ready = None
+        blocked_cpu = None
         switches = 0
         notices = 0
         with output.open(encoding="utf-8-sig", errors="replace", newline="") as source:
@@ -30,6 +32,9 @@ def main(etl2md, xperf, trace):
                 if len(fields) > 5 and fields[0] == "ReadyThread" and fields[1].isdigit():
                     notices += 1
                     if int(fields[5]) == tid:
+                        wake = int(fields[1])
+                        if pending is None and blocked is not None and start_us <= wake < stop_us:
+                            expected_blocked.append((blocked * 1000, wake * 1000, blocked_cpu))
                         pending = int(fields[1]) if pending is None else -1
                     continue
                 if len(fields) <= 16 or fields[0] != "CSwitch" or not fields[1].isdigit():
@@ -45,6 +50,7 @@ def main(etl2md, xperf, trace):
                 previous[cpu] = (time, incoming)
                 if outgoing == tid:
                     blocked = time if fields[12] == "Waiting" else None
+                    blocked_cpu = cpu
                     left_ready = time if fields[12] == "Ready" and incoming != tid else None
                     pending = None
                 if incoming == tid:
@@ -105,6 +111,16 @@ def main(etl2md, xperf, trace):
         assert restored == text, restored
         restored_ready = run(etl2md, "query", index, *ready_selection).decode()
         assert restored_ready == ready, restored_ready
+        blocked_selection = ("--view", "scheduler.blocked", *selection[2:])
+        blocked_page = run(etl2md, "query", trace, *blocked_selection).decode()
+        restored_blocked = run(etl2md, "query", index, "--storage", "disk", *blocked_selection).decode()
+        assert restored_blocked == blocked_page
+        actual_blocked = [tuple(map(int, row)) for row in re.findall(
+            r"^\| (\d+) \| (\d+) \| \d+ \| (\d+) \| 11780 \| [^\n]+ \| E\d+ \| E\d+ \|$",
+            blocked_page, re.MULTILINE)]
+        assert len(actual_blocked) == len(expected_blocked) > 0, (actual_blocked, expected_blocked)
+        for (start, wake, cpu), (ref_start, ref_wake, ref_cpu) in zip(actual_blocked, expected_blocked):
+            assert cpu == ref_cpu and abs(start - ref_start) <= 1000 and abs(wake - ref_wake) <= 1000
         finding = run(etl2md, "query", index, "--view", "findings",
                       "--rule", "scheduler.ready.p99.v1", "--threshold", "700000",
                       "--min-samples", "10", *selection[2:]).decode()
@@ -135,6 +151,7 @@ def main(etl2md, xperf, trace):
             end - start for start, end, _ in actual), timeline
         print(f"Matched {len(actual)} PowerPoint intervals and all {switches} CSwitch records with xperf.")
         print(f"Matched {len(ready_rows)} ready intervals and their evidence sources with xperf.")
+        print(f"Matched {len(actual_blocked)} blocked intervals and their switch-out CPUs with xperf.")
 
 
 if __name__ == "__main__":

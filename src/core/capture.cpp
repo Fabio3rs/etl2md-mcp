@@ -1,6 +1,8 @@
 #include "etl2md/capture.hpp"
 
 #include "digest.hpp"
+#include "perf_futex.hpp"
+#include "process_memory.hpp"
 
 #include <algorithm>
 #include <stdexcept>
@@ -33,6 +35,14 @@ const ResolvedSymbol *SymbolIndex::at(SymbolAddress address) const {
                                                 &ResolvedSymbol::lookup);
     return found != resolved.end() && found->lookup == address ? &*found
                                                                : nullptr;
+}
+
+std::string_view SymbolIndex::reason(std::uint32_t module) const {
+    const auto found = std::ranges::lower_bound(modules, module, {},
+                                                &ModuleSymbolStatus::module);
+    return found != modules.end() && found->module == module
+               ? std::string_view(found->reason)
+               : std::string_view{};
 }
 
 Result<CaptureSnapshot> open_etl(const std::filesystem::path &path,
@@ -72,8 +82,10 @@ CaptureSnapshot::CaptureSnapshot(CaptureMetadata metadata,
                                    {}}) {}
 
 CaptureSnapshot::CaptureSnapshot(CaptureInput input, std::stop_token stop)
-    : metadata_(input.metadata), events_(std::move(input.events)),
+    : metadata_(std::move(input.metadata)), events_(std::move(input.events)),
       profile_event_indices_(events_.backing()),
+      process_memory_event_indices_(events_.backing()),
+      futex_event_indices_(events_.backing()),
       properties_(std::move(input.properties)) {
     auto &lifecycle = input.lifecycle;
     auto &images = input.images;
@@ -95,6 +107,21 @@ CaptureSnapshot::CaptureSnapshot(CaptureInput input, std::stop_token stop)
     cancel();
     Digest digest;
     digest.add("etl2md-model-v8");
+    const bool perf = metadata_.source == CaptureSource::perf;
+    if (perf) {
+        digest.add("perf-v1");
+        digest.add(metadata_.clock_origin_ns);
+        digest.add(metadata_.source_lost_samples);
+        digest.add(metadata_.source_unsupported_records);
+        for (auto &metric : metadata_.perf_metrics) {
+            metric.timed_stat_deltas = 0;
+            metric.rss_members = 0;
+            digest.add(metric.type);
+            digest.add(metric.config);
+            digest.add(metric.sample_type);
+            digest.add(metric.name);
+        }
+    }
     for (const auto value :
          {metadata_.start_filetime, metadata_.duration_ns,
           std::uint64_t{metadata_.cpu_count},
@@ -114,24 +141,64 @@ CaptureSnapshot::CaptureSnapshot(CaptureInput input, std::stop_token stop)
     digest.add(metadata_.malformed_cache_records);
 
     std::uint64_t previous_time = 0;
+    std::uint64_t previous_timed_sequence = 0, previous_unknown_sequence = 0;
+    std::size_t first_unknown = events.size();
+    bool timed_ties_out_of_order = false, unknown_out_of_order = false;
+    bool timed_after_unknown = false;
     std::size_t decoded_samples = 0;
+    std::size_t process_memory_records = 0;
+    std::size_t futex_records = 0;
     std::size_t disk_candidates = 0;
     bool has_usb_candidates = false;
+    bool has_present_starts = false;
+    bool has_gpu_records = false;
+    const bool has_rss = std::ranges::any_of(metadata_.perf_metrics, &PerfMetric::is_rss);
+    std::vector<FutexTracepoint> futex_roles{FutexTracepoint::other};
+    if (perf) {
+        std::ranges::transform(metadata_.perf_metrics, std::back_inserter(futex_roles), futex_tracepoint);
+    }
+    const bool has_futex = std::ranges::find(futex_roles, FutexTracepoint::entry) != futex_roles.end() &&
+                           std::ranges::find(futex_roles, FutexTracepoint::exit) != futex_roles.end();
+    const auto futex_event = [&](const Event &event) {
+        // A reused process or thread ID must never complete an earlier wait.
+        return futex_lifetime_boundary(event) ||
+               (event.event_id == 9 && event.source_event < futex_roles.size() &&
+                futex_roles[event.source_event] != FutexTracepoint::other);
+    };
     for (const auto &event : events) {
         checkpoint();
+        process_memory_records += !perf && process_memory_snapshot(event);
+        futex_records += has_futex && futex_event(event);
         disk_candidates += DiskIndex::is_candidate(event);
         has_usb_candidates =
             has_usb_candidates || UsbIndex::is_candidate(event);
+        has_present_starts = has_present_starts || (!perf && PresentIndex::is_candidate(event));
+        has_gpu_records = has_gpu_records || (!perf && GpuRenderIndex::is_candidate(event));
         if (event.time_ns == unknown_time) {
+            if (unknown_ == 0) {
+                first_unknown = static_cast<std::size_t>(&event - events.data());
+            }
+            unknown_out_of_order |= event.sequence < previous_unknown_sequence;
+            previous_unknown_sequence = event.sequence;
             ++unknown_;
         } else {
+            timed_after_unknown |= unknown_ != 0;
+            timed_ties_out_of_order |= event.time_ns == previous_time &&
+                event.sequence < previous_timed_sequence;
             inversions_ += event.time_ns < previous_time;
             previous_time = event.time_ns;
+            previous_timed_sequence = event.sequence;
         }
         digest.add(event.sequence);
         digest.add(event.time_ns);
-        digest.add({reinterpret_cast<const char *>(event.provider.data()),
-                    event.provider.size()});
+        if (perf && event.provider == ProviderId{}) {
+            // Perf records have no ETW provider. Preserve the digest of its
+            // sixteen zero bytes without stepping through them individually.
+            digest.add_zero_bytes<ProviderId{}.size()>();
+        } else {
+            digest.add({reinterpret_cast<const char *>(event.provider.data()),
+                        event.provider.size()});
+        }
         digest.add(event.header_pid);
         digest.add(event.header_tid);
         digest.add(event.cpu);
@@ -142,22 +209,44 @@ CaptureSnapshot::CaptureSnapshot(CaptureInput input, std::stop_token stop)
         digest.add(event.level);
         digest.add(event.lifecycle);
         digest.add(static_cast<std::uint64_t>(event.profile_state));
+        if (perf) {
+            digest.add(event.source_event);
+            digest.add(event.sample_ticks);
+        }
         if (event.profile_state != ProfileState::other) {
             ++profile_candidates_;
         }
         if (event.profile_state == ProfileState::decoded) {
             ++decoded_samples;
+            if (perf_metric(event.source_event)) {
+                ++metadata_.perf_metrics[event.source_event - 1].samples;
+            }
             digest.add(event.sample.instruction_pointer);
             digest.add(event.sample.thread_id);
-            digest.add(event.sample_ticks);
+            if (!perf) {
+                digest.add(event.sample_ticks);
+            }
         }
         const auto payload_index =
             static_cast<std::size_t>(event.payload_state);
         ++payload_counts_.at(payload_index);
         digest.add(payload_index);
+        const bool timed_stat = perf && event.event_id == perf_stat_record_type &&
+            event.time_ns != unknown_time && perf_metric(event.source_event);
         for (const auto &property : this->properties(event)) {
-            digest.add(property_name(property));
+            const auto name = property_name(property);
+            if (timed_stat && name == "perf.stat.delta" &&
+                std::holds_alternative<std::uint64_t>(property.value)) {
+                ++metadata_.perf_metrics[event.source_event - 1].timed_stat_deltas;
+            }
+            digest.add(name);
             digest.add_property(property.value);
+        }
+        if (has_rss) {
+            if (const auto rss = perf_rss(event)) {
+                auto &members = metadata_.perf_metrics[event.source_event - 1].rss_members;
+                members |= static_cast<std::uint8_t>(1U << static_cast<unsigned>(rss->member));
+            }
         }
     }
     if (has_usb_candidates) {
@@ -190,6 +279,11 @@ CaptureSnapshot::CaptureSnapshot(CaptureInput input, std::stop_token stop)
         digest.add(image.timestamp);
         digest.add(static_cast<std::uint64_t>(image.transition));
         digest.add(image.path);
+        if (perf && (image.file_offset != 0 || !image.build_id.empty())) {
+            digest.add("elf-mapping");
+            digest.add(image.file_offset);
+            digest.add(image.build_id);
+        }
     }
     cancel();
     modules_ = ModuleIndex(identities_, std::move(images));
@@ -255,19 +349,86 @@ CaptureSnapshot::CaptureSnapshot(CaptureInput input, std::stop_token stop)
         }
         files_ = FileIndex(std::move(input.files), identities_, stop);
     }
+    if (perf) {
+        const auto switch_walks = std::ranges::partition(walks, [&](const auto &walk) {
+            checkpoint();
+            if (walk.evidence == 0 || walk.evidence > events.size() || walk.frames.empty()) {
+                return true;
+            }
+            // Perf offsets in the unsorted record store use the original sequence.
+            const auto &event = events[static_cast<std::size_t>(walk.evidence - 1)];
+            const auto *metric = perf_metric(event.source_event);
+            return event.sequence != walk.evidence || !metric || metric->type != 2 ||
+                metric->name != "sched:sched_switch";
+        });
+        switch_out_paths_.reserve(static_cast<std::size_t>(switch_walks.size()));
+        for (auto &walk : switch_walks) {
+            checkpoint();
+            const auto &event = events[static_cast<std::size_t>(walk.evidence - 1)];
+            const auto process = event.time_ns == unknown_time ? 0 : identities_.at(
+                EntityKind::process, walk.pid, {event.time_ns, event.sequence});
+            switch_out_paths_.push_back({.scope = {process, 0, process == 0 ? event.sequence : 0},
+                                         .raw_pid = walk.pid, .frames = std::move(walk.frames),
+                                         .first_sample = event.sequence, .first_walk = walk.evidence,
+                                         .first_sample_ns = event.time_ns});
+        }
+        walks.erase(switch_walks.begin(), switch_walks.end());
+        std::ranges::sort(switch_out_paths_, {}, &StackPath::first_sample);
+    }
     const auto time_key = [&](const Event &event) {
         checkpoint();
         return std::tuple{event.time_ns, event.sequence};
     };
-    if (!std::ranges::is_sorted(events, {}, time_key)) {
+    constexpr std::size_t max_unknown_scratch = 256;
+    if (inversions_ != 0 || timed_ties_out_of_order ||
+        (timed_after_unknown && unknown_ > max_unknown_scratch)) {
         std::ranges::sort(events, {}, time_key);
+    } else if (timed_after_unknown) {
+        // Keep the existing chronology while moving the few untimed records to
+        // the end. The scratch space stays bounded even for disk-backed traces.
+        std::vector<Event> untimed;
+        untimed.reserve(unknown_);
+        auto tail = events.subspan(first_unknown);
+        auto next = tail.begin();
+        for (const auto &event : tail) {
+            checkpoint();
+            if (event.time_ns == unknown_time) {
+                untimed.push_back(event);
+            } else {
+                *next++ = event;
+            }
+        }
+        if (unknown_out_of_order) {
+            std::ranges::sort(untimed, {}, &Event::sequence);
+        }
+        std::ranges::copy(untimed, next);
+    } else if (unknown_out_of_order) {
+        std::ranges::sort(events.subspan(first_unknown), {}, time_key);
     }
-    if (decoded_samples != 0) {
+    if (has_present_starts) {
+        presents_ = PresentIndex(*this, stop);
+    }
+    if (has_gpu_records) {
+        gpu_render_ = GpuRenderIndex(*this, stop);
+    }
+    if (perf) {
+        files_ = FileIndex(*this, stop);
+        disk_ = DiskIndex(*this, stop);
+    }
+    if (decoded_samples != 0 || process_memory_records != 0 || futex_records != 0) {
         profile_event_indices_.reserve(decoded_samples);
+        process_memory_event_indices_.reserve(process_memory_records);
+        futex_event_indices_.reserve(futex_records);
         for (std::size_t index = 0; index < events.size(); ++index) {
             checkpoint();
             if (events[index].profile_state == ProfileState::decoded) {
                 profile_event_indices_.push_back(index);
+            }
+            if (process_memory_records != 0 && process_memory_snapshot(events[index])) {
+                process_memory_event_indices_.push_back(index);
+            }
+            if (futex_records != 0 && futex_event(events[index])) {
+                futex_event_indices_.push_back(index);
             }
         }
     }
@@ -305,32 +466,79 @@ CaptureSnapshot::CaptureSnapshot(CaptureInput input, std::stop_token stop)
                 digest.add(entry.flags);
             }
         }
-        scheduler_ = SchedulerIndex(input.scheduler, identities_, stop);
+        scheduler_ = SchedulerIndex(input.scheduler, identities_, stop, events_.backing());
     }
     revision_ = digest.hex();
 }
 
-EventContext CaptureSnapshot::context(const Event &event) const {
+std::optional<PerfRss> CaptureSnapshot::perf_rss(const Event &event) const {
+    constexpr std::uint16_t sample_type = 9;
+    if (event.event_id != sample_type || event.time_ns == unknown_time ||
+        event.header_pid == unknown_os_id || event.header_pid == 0) {
+        return std::nullopt;
+    }
+    const auto *metric = perf_metric(event.source_event);
+    if (!metric || !metric->is_rss()) {
+        return std::nullopt;
+    }
+    std::optional<std::uint64_t> member, bytes;
+    bool current = false;
+    std::uint32_t address_space{};
+    for (const auto &property : properties(event)) {
+        const auto name = property_name(property);
+        if (name == "curr" || name == "mm_id") {
+            if (const auto *value = std::get_if<std::uint64_t>(&property.value)) {
+                if (name == "curr") {
+                    current = *value == 1;
+                } else {
+                    address_space = *value <= UINT32_MAX ? static_cast<std::uint32_t>(*value) : 0;
+                }
+            }
+        } else if (name == "member" || name == "size") {
+            if (const auto *value = std::get_if<std::int64_t>(&property.value);
+                value && *value >= 0) {
+                (name == "member" ? member : bytes) = static_cast<std::uint64_t>(*value);
+            }
+        }
+    }
+    if (!current || !address_space || !member || !bytes) {
+        return std::nullopt;
+    }
+    using enum PerfRssMember;
+    switch (*member) {
+    case static_cast<unsigned>(file): return PerfRss{file, *bytes, address_space};
+    case static_cast<unsigned>(anonymous): return PerfRss{anonymous, *bytes, address_space};
+    case static_cast<unsigned>(shared): return PerfRss{shared, *bytes, address_space};
+    default: return std::nullopt;
+    }
+}
+
+EventContext CaptureSnapshot::context(const Event &event, LifetimeIndex::LookupCache *cache) const {
     if (event.lifecycle) {
         return identities_.evidence(event.sequence).value_or(EventContext{});
     }
     const EventTime time{event.time_ns, event.sequence};
+    const auto lookup = [&](EntityKind kind, std::uint32_t id) {
+        return cache ? identities_.at(kind, id, time, *cache) : identities_.at(kind, id, time);
+    };
     const bool sample = event.profile_state == ProfileState::decoded;
-    auto process_id =
-        sample ? 0
-               : identities_.at(EntityKind::process, event.header_pid, time);
-    auto thread_id = identities_.at(
-        EntityKind::thread, sample ? event.sample.thread_id : event.header_tid,
-        time);
+    const bool use_header_pid = !sample || metadata_.source == CaptureSource::perf;
+    auto process_id = use_header_pid
+        ? lookup(EntityKind::process, event.header_pid) : 0;
+    auto thread_id = lookup(EntityKind::thread, sample ? event.sample.thread_id : event.header_tid);
     if (const auto *thread = identities_.by_id(EntityKind::thread, thread_id)) {
-        const auto owner =
-            identities_.at(EntityKind::process, thread->owner_pid, time);
-        if ((!sample && event.header_pid != unknown_os_id &&
-             event.header_pid != thread->owner_pid) ||
-            (thread->owner_instance != 0 && thread->owner_instance != owner)) {
+        if (!sample && event.header_pid != unknown_os_id &&
+            event.header_pid != thread->owner_pid) {
             thread_id = 0;
         } else if (thread->owner_instance != 0) {
-            process_id = owner;
+            const auto owner = use_header_pid && thread->owner_pid == event.header_pid
+                ? process_id
+                : lookup(EntityKind::process, thread->owner_pid);
+            if (thread->owner_instance == owner) {
+                process_id = owner;
+            } else {
+                thread_id = 0;
+            }
         }
     }
     return {process_id, thread_id};
@@ -366,6 +574,16 @@ SymbolAddress CaptureSnapshot::symbol_address(const StackPath &stack,
     return module_offset(modules_, id, address);
 }
 
+const StackPath *CaptureSnapshot::switch_out_path(std::uint64_t sequence) const {
+    const auto path = std::ranges::lower_bound(switch_out_paths_, sequence, {}, &StackPath::first_sample);
+    return path != switch_out_paths_.end() && path->first_sample == sequence ? &*path : nullptr;
+}
+
+std::span<const std::uint64_t> CaptureSnapshot::switch_out_callchain(std::uint64_t sequence) const {
+    const auto *path = switch_out_path(sequence);
+    return path ? std::span(path->frames) : std::span<const std::uint64_t>{};
+}
+
 std::span<const Property>
 CaptureSnapshot::properties(const Event &event) const {
     if (event.first_property > properties_.values.size() ||
@@ -381,6 +599,7 @@ std::string_view
 CaptureSnapshot::property_name(const Property &property) const {
     return properties_.names.at(property.name);
 }
+
 
 std::string provider_text(const ProviderId &provider) {
     constexpr std::string_view digits = "0123456789abcdef";

@@ -113,6 +113,11 @@ def main(etl2md, xperf, trace):
         actual = [int(address, 16) for address in re.findall(
             r"^\| \d+ \| (0x[0-9a-f]+) \|$", inspected, re.MULTILINE)]
         assert actual == reference and len(reference) > 1 and actual[0] == int(evidence[2], 16), inspected
+        inline = run(etl2md, "inspect", trace, "--id", evidence[1], "--request-stack", "true",
+                     "--limit", "64", "--max-depth", "64").decode()
+        assert f"Sample: {evidence[1]} | Inline StackWalk: E" in inline, inline
+        assert [int(address, 16) for address in re.findall(
+            r"^\| (0x[0-9a-f]+) \|", inline, re.MULTILINE)] == reference, inline
         tree = run(etl2md, "query", trace, "--view", "cpu.calltree", "--max-depth", "64",
                    "--limit", "64", *sample_args).decode()
         nodes = re.findall(r"^\| \d+ \| \d+ \| \d+ \| [EPT]\d+ \| (0x[0-9a-f]+) "
@@ -133,14 +138,19 @@ def main(etl2md, xperf, trace):
         reference = [int(address, 16) for address in definition[3:] if address.strip()]
         events = run(etl2md, "query", trace, "--view", "events", "--sample-tid", "45728",
                      "--from-ns", "185419000", "--to-ns", "185422000").decode()
-        evidence = re.search(r"^\| E\d+ \| 185420\d{3} .*? \| 45728 \| (0x[0-9a-f]+) "
+        evidence = re.search(r"^\| (E\d+) \| 185420\d{3} .*? \| 45728 \| (0x[0-9a-f]+) "
                              r"\| (S\d+) \|", events, re.MULTILINE)
         assert evidence, events
-        inspected = run(etl2md, "inspect", trace, "--id", evidence[2], "--limit", "192").decode()
+        inspected = run(etl2md, "inspect", trace, "--id", evidence[3], "--limit", "192").decode()
         actual = [int(address, 16) for address in re.findall(
             r"^\| \d+ \| (0x[0-9a-f]+) \|$", inspected, re.MULTILINE)]
         assert re.search(r"StackWalk: E\d+ \| Cache definition: E\d+", inspected), inspected
-        assert actual == reference and len(reference) > 1 and actual[0] == int(evidence[1], 16), inspected
+        assert actual == reference and len(reference) > 1 and actual[0] == int(evidence[2], 16), inspected
+        cached_source = run(etl2md, "inspect", trace, "--id", evidence[1], "--request-stack", "true",
+                            "--limit", "64", "--max-depth", "64").decode()
+        assert re.search(r"StackWalk: E\d+ \| Cache definition: E\d+", cached_source), cached_source
+        assert [int(address, 16) for address in re.findall(
+            r"^\| (0x[0-9a-f]+) \|", cached_source, re.MULTILINE)] == reference, cached_source
         print(f"Matched all {len(reference)} keyed user frames and retained both evidence events.")
 
         # The same workload has a kernel sample with two keyed fragments at
@@ -168,6 +178,11 @@ def main(etl2md, xperf, trace):
             r"StackWalk: (E\d+) \| Cache definition: (E\d+) \| User StackWalk: (E\d+) "
             r"\| User cache definition: (E\d+)", split_inspected)
         assert stack_evidence and len(set(stack_evidence.groups())) == 4, split_inspected
+        split_source = run(etl2md, "inspect", trace, "--id", split[1], "--request-stack", "true",
+                           "--limit", "64", "--max-depth", "64").decode()
+        assert stack_evidence[0] in split_source, split_source
+        assert [int(address, 16) for address in re.findall(
+            r"^\| (0x[0-9a-f]+) \|", split_source, re.MULTILINE)] == split_frames, split_source
         split_tree = run(etl2md, "query", trace, "--view", "cpu.calltree", "--max-depth", "64",
                          "--limit", "64", *split_args).decode()
         split_nodes = re.findall(r"^\| \d+ \| \d+ \| \d+ \| [EPT]\d+ \| (0x[0-9a-f]+) "
@@ -213,11 +228,11 @@ def main(etl2md, xperf, trace):
             index_file = pathlib.Path(temporary) / "capture.etli"
             run(etl2md, "index", trace, "--out", index_file)
             assert run(etl2md, "inspect", index_file, "--id", sample_id[1]).decode() == detail
-            assert run(etl2md, "inspect", index_file, "--id", evidence[2], "--limit", "192").decode() == inspected
+            assert run(etl2md, "inspect", index_file, "--id", evidence[3], "--limit", "192").decode() == inspected
             assert run(etl2md, "query", index_file, "--view", "modules", "--process",
                        process[1]).decode() == modules
             assert run(etl2md, "inspect", index_file, "--storage", "disk", "--id",
-                       evidence[2], "--limit", "192").decode() == inspected
+                       evidence[3], "--limit", "192").decode() == inspected
             assert run(etl2md, "inspect", index_file, "--storage", "disk", "--id",
                        split[3], "--limit", "192").decode() == split_inspected
         print("Matched the CoreCLR image range, build fields and a linked sample with xperf.")

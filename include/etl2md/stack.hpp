@@ -35,6 +35,15 @@ struct StackDefinition {
     std::vector<std::uint64_t> frames;
 };
 
+struct SourceStack {
+    std::uint64_t walk{}, definition{}, user_walk{}, user_definition{};
+    std::uint32_t tid{};
+    std::vector<std::uint64_t> frames{};
+    bool fragment{};
+    bool switch_in{};
+    std::uint32_t process{};
+};
+
 struct StackScope {
     std::uint32_t process{};
     std::uint32_t thread{};
@@ -74,6 +83,8 @@ decode_stack_reference(std::span<const std::byte> data, unsigned version,
 decode_stack_definition(std::span<const std::byte> data, unsigned version,
                         unsigned pointer_bytes);
 
+[[nodiscard]] bool stack_definition_matches(const StackDefinition &definition, bool kernel);
+
 [[nodiscard]] std::uint64_t relative_counter_ns(std::int64_t timestamp,
                                                 std::int64_t origin,
                                                 std::uint64_t frequency);
@@ -87,6 +98,10 @@ class StackIndex {
                std::size_t remaining_bytes);
 
     [[nodiscard]] const SampleStack *for_sample(std::uint64_t sequence) const;
+    // Keep one hint per scan, initialized to zero. Lookup accepts any sequence
+    // order.
+    [[nodiscard]] const SampleStack *for_sample(std::uint64_t sequence,
+                                                std::size_t &hint) const;
     [[nodiscard]] const StackPath *path(std::uint32_t id) const;
     [[nodiscard]] std::size_t paths() const { return paths_.size(); }
     [[nodiscard]] std::size_t linked() const { return links_.size(); }

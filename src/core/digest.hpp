@@ -4,6 +4,7 @@
 
 #include <bit>
 #include <charconv>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -25,6 +26,19 @@ class Digest {
         for (const char byte : value) {
             add_byte(static_cast<unsigned char>(byte));
         }
+    }
+
+    template <std::size_t length> void add_zero_bytes() {
+        add(length);
+        // A zero byte leaves the XOR unchanged.
+        constexpr auto factor = [] {
+            std::uint64_t value = 1;
+            for (std::size_t index = 0; index < length; ++index) {
+                value *= prime;
+            }
+            return value;
+        }();
+        value_ *= factor;
     }
 
     void add_property(const PropertyValue &value) {
@@ -53,9 +67,11 @@ class Digest {
     [[nodiscard]] std::uint64_t value() const { return value_; }
 
   private:
+    static constexpr std::uint64_t prime = 1099511628211ULL;
+
     void add_byte(unsigned char byte) {
         value_ ^= byte;
-        value_ *= 1099511628211ULL;
+        value_ *= prime;
     }
 
     std::uint64_t value_{14695981039346656037ULL};

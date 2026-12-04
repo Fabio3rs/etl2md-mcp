@@ -10,7 +10,7 @@ import tempfile
 
 START, END = 160_000, 500_000  # xperf CSV timestamps are in whole microseconds.
 NAMED_START, NAMED_END = 1_643_200, 1_643_300
-KINDS = {"FileIoRead": "Read", "FileIoWrite": "Write"}
+KINDS = {"FileIoRead": "Read", "FileIoWrite": "Write", "FileIoFlush": "Sync"}
 
 
 def run(*args):
@@ -20,7 +20,7 @@ def run(*args):
 def reference(source):
     requests, completions, selected, pending = 0, 0, [[], []], {}
     for row in csv.reader(source, skipinitialspace=True):
-        if len(row) <= 12 or not row[1].isdigit():
+        if len(row) <= 9 or not row[1].isdigit():
             continue
         event, time = row[0], int(row[1])
         if event in KINDS:
@@ -28,9 +28,10 @@ def reference(source):
             for group, (start, end) in enumerate(((START, END), (NAMED_START, NAMED_END))):
                 if start <= time < end:
                     pending[row[7]] = (group, len(selected[group]))
-                    selected[group].append((time, KINDS[event], int(row[10], 16),
-                                            int(row[6]), int(row[3]), row[14], None))
-        if event == "FileIoOpEnd" and row[12] in KINDS:
+                    sync = event == "FileIoFlush"
+                    selected[group].append((time, KINDS[event], None if sync else int(row[10], 16),
+                                            int(row[6]), int(row[3]), row[9 if sync else 14], None))
+        if event == "FileIoOpEnd" and len(row) > 12 and row[12] in KINDS:
             completions += 1
             if row[7] in pending:
                 group, index = pending.pop(row[7])
@@ -83,6 +84,19 @@ def verify_mcp(exe, folder, index, clean_page):
         for evidence in match.groups():
             inspected = tool("inspect", {"capture": handle, "id": evidence})
             assert re.search(rf"\b{evidence}\b", inspected), inspected
+        named_filter = {"path": "automaticDestinations-ms", "from_ns": str(NAMED_START * 1000),
+                        "to_ns": str(NAMED_END * 1000)}
+        grouped = send("tools/call", {"name": "query", "arguments": {
+            "capture": handle, "view": "timeline", "filter": named_filter,
+            "options": {"metric": "file.read.ns", "bucket_ns": "100000"},
+            "group_by": ["path"], "sort": [{"field": "p99", "order": "desc"}], "limit": 5}})
+        assert not grouped["isError"], grouped
+        [detail] = [step["arguments"] for step in grouped["structuredContent"]["followups"]
+                    if step["arguments"].get("view") == "file.io"]
+        exact = detail["filter"]["path_exact"]
+        assert exact.endswith(".automaticDestinations-ms")
+        assert detail["filter"] == dict(named_filter, operation="read", path_exact=exact)
+        assert "Selected file requests: 30" in tool("query", detail)
         tool("close_capture", {"capture": handle})
         rpc.stdin.close()
         assert rpc.wait(timeout=10) == 0, rpc.stderr.read()
@@ -90,7 +104,7 @@ def verify_mcp(exe, folder, index, clean_page):
 
 def item_rows(page):
     return [[value.strip() for value in line.strip().strip("|").split("|")]
-            for line in page.splitlines() if re.match(r"^\| \d+ \| (Read|Write) \| ", line)]
+            for line in page.splitlines() if re.match(r"^\| \d+ \| (Read|Write|Sync) \| ", line)]
 
 
 def compare(actual, expected):
@@ -100,7 +114,8 @@ def compare(actual, expected):
     for row, ref in zip(actual, expected):
         time, kind, size, cpu, tid, path, completion = ref
         assert abs(int(row[0]) - time * 1000) <= 1000, (row, ref)
-        assert (row[1], int(row[2]), int(row[7]), int(row[8])) == (kind, size, cpu, tid), (row, ref)
+        assert (row[1], row[2], int(row[7]), int(row[8])) == (
+            kind, str(size) if size is not None else "N/A", cpu, tid), (row, ref)
         if row[12] != "N/A":
             # xperf may convert the NT volume prefix to a drive letter.
             assert html.unescape(row[12]).split("\\")[-1].lower() == path.split("\\")[-1].lower(), (row, ref)
@@ -113,7 +128,7 @@ def compare(actual, expected):
             assert abs(int(row[4]) - end * 1000) <= 1000, (row, ref)
             assert int(row[5]) == int(row[4]) - int(row[0]), row
             assert int(row[6], 16) == status, (row, ref)
-            assert row[3] == (str(extra) if status == 0 and extra <= size else "N/A"), (row, ref)
+            assert row[3] == (str(extra) if status == 0 and size is not None and extra <= size else "N/A"), (row, ref)
     return named
 
 
@@ -144,7 +159,7 @@ def main(exe, xperf, trace):
             if not cursor:
                 break
             page = run(exe, "query", index, *selection, "--cursor", cursor[1]).decode()
-        assert {row[1] for row in actual} == {"Read", "Write"}
+        assert {row[1] for row in actual} == {"Read", "Write", "Sync"}
         named = compare(actual, expected)
         focused = run(exe, "query", index, "--storage", "disk", "--view", "file.io",
                       "--from-ns", str(NAMED_START * 1000), "--to-ns", str(NAMED_END * 1000),

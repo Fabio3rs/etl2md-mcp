@@ -13,6 +13,8 @@ struct ImageRecord {
     std::uint32_t timestamp{};
     Transition transition{};
     std::string path;
+    std::uint64_t file_offset{};
+    std::string build_id{};
 };
 
 struct Module {
@@ -21,6 +23,12 @@ struct Module {
     std::optional<EventTime> end;
     std::uint64_t end_evidence{};
 };
+
+// The retained image vector can grow to twice its size. ModuleIndex reserves
+// one slot per possible load before construction. The remaining allowance
+// covers its active map and address lookup entries.
+inline constexpr auto etw_image_record_cost =
+    2 * sizeof(ImageRecord) + sizeof(Module) + 80;
 
 // On success, payload advances to the image name.
 [[nodiscard]] std::optional<ImageRecord>

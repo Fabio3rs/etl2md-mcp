@@ -166,6 +166,11 @@ decode_stack_definition(std::span<const std::byte> data, unsigned version,
     return definition;
 }
 
+bool stack_definition_matches(const StackDefinition &definition, bool kernel) {
+    const auto space = definition.frames.empty() ? StackDomain::unknown : domain(definition.frames.back());
+    return space == StackDomain::unknown || (space == StackDomain::kernel) == kernel;
+}
+
 StackIndex::StackIndex(const CaptureSnapshot &capture,
                        std::vector<StackWalkRecord> records,
                        std::vector<StackDefinition> definitions,
@@ -178,13 +183,10 @@ StackIndex::StackIndex(const CaptureSnapshot &capture,
              std::vector<const StackDefinition *>>
         generations;
     for (const auto &definition : definitions) {
-        const auto space = definition.frames.empty()
-                               ? StackDomain::unknown
-                               : domain(definition.frames.back());
-        if (space != StackDomain::kernel) {
+        if (stack_definition_matches(definition, false)) {
             generations[{definition.cache_key, false}].push_back(&definition);
         }
-        if (space != StackDomain::user) {
+        if (stack_definition_matches(definition, true)) {
             generations[{definition.cache_key, true}].push_back(&definition);
         }
     }
@@ -213,9 +215,11 @@ StackIndex::StackIndex(const CaptureSnapshot &capture,
     }
     for (const auto index : capture.profile_event_indices()) {
         const auto &event = capture.events()[index];
-        if (event.sample_ticks != 0) {
-            const StackKey key{event.sample_ticks, event.sample.thread_id,
-                               event.cpu};
+        const auto ticks = capture.metadata().source == CaptureSource::perf
+                               ? event.sequence
+                               : event.sample_ticks;
+        if (ticks != 0) {
+            const StackKey key{ticks, event.sample.thread_id, event.cpu};
             const auto match =
                 std::ranges::lower_bound(groups, key, {}, &WalkGroup::key);
             if (match != groups.end() && match->key == key) {
@@ -355,6 +359,23 @@ const SampleStack *StackIndex::for_sample(std::uint64_t sequence) const {
     const auto it =
         std::ranges::lower_bound(links_, sequence, {}, &SampleStack::sample);
     return it != links_.end() && it->sample == sequence ? &*it : nullptr;
+}
+
+const SampleStack *StackIndex::for_sample(std::uint64_t sequence,
+                                          std::size_t &hint) const {
+    hint = std::min(hint, links_.size());
+    if (hint < links_.size() && links_[hint].sample == sequence) {
+        return &links_[hint++];
+    }
+    if ((hint == 0 || links_[hint - 1].sample < sequence) &&
+        (hint == links_.size() || sequence < links_[hint].sample)) {
+        return nullptr;
+    }
+    const auto it =
+        std::ranges::lower_bound(links_, sequence, {}, &SampleStack::sample);
+    hint = static_cast<std::size_t>(it - links_.begin());
+    return it != links_.end() && it->sample == sequence ? &links_[hint++]
+                                                        : nullptr;
 }
 
 const StackPath *StackIndex::path(std::uint32_t id) const {

@@ -1,4 +1,5 @@
 #include "tdh_decode.hpp"
+#include "../../core/process_memory.hpp"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -37,6 +38,10 @@ constexpr unsigned field_tags_flag = 0x40;
 constexpr unsigned utf8_output = 35; // TDH_OUTTYPE_UTF8
 
 constexpr unsigned boolean_output = 13; // TDH_OUTTYPE_BOOLEAN
+constexpr GUID kernel_memory{0xd1d93ef7,
+                             0xe1f2,
+                             0x4f45,
+                             {0x99, 0x43, 0x03, 0xd2, 0x45, 0xfe, 0x6c, 0x00}};
 
 // TDH_IN_TYPE values from the SDK. Older MinGW headers omit the enum.
 enum class InputType : USHORT {
@@ -421,32 +426,130 @@ std::string process_image_name(EVENT_RECORD &record) {
 
 struct TdhDecoder::Impl {
     std::size_t budget{};
+    std::size_t general_budget{};
     std::size_t cache_budget{};
     SchemaCache cache{};
     std::size_t used{};
+    std::size_t general_used{};
     std::size_t cache_used{};
+    bool analysis_budget_exceeded{};
+    bool reduce_gpu_fields{};
     PropertyStore properties;
     std::map<std::string, std::uint32_t, std::less<>> names;
     std::map<Key, Schema> schemas;
     std::vector<ULONG64> metadata;
     std::vector<Property> scratch;
+    std::vector<std::uint32_t> memory_pids;
 
-    std::optional<std::uint32_t> intern(std::string name) {
+    [[nodiscard]] std::size_t remaining(bool prioritized) const {
+        const auto total = budget - used;
+        return prioritized ? total : std::min(total, general_budget - general_used);
+    }
+
+    void account(std::size_t cost, bool prioritized) {
+        used += cost;
+        if (!prioritized) {
+            general_used += cost;
+        }
+    }
+
+    std::optional<std::uint32_t> intern(std::string name, bool prioritized) {
         if (const auto existing = names.find(name); existing != names.end()) {
             return existing->second;
         }
         const auto cost = 4 * sizeof(std::string) + 2 * name.size();
-        if (cost > budget - used) {
+        if (cost > remaining(prioritized)) {
+            analysis_budget_exceeded |= prioritized;
             return std::nullopt;
         }
         const auto index = static_cast<std::uint32_t>(properties.names.size());
         names.emplace(name, index);
         properties.names.push_back(std::move(name));
-        used += cost;
+        account(cost, prioritized);
         return index;
     }
 
-    Schema make_schema(EVENT_RECORD &record, bool usb) {
+    bool decode_process_memory(const EVENT_RECORD &record, Event &event) {
+        const auto &header = record.EventHeader;
+        if (event.event_id != 2 || event.opcode != 0 || event.version > 2 ||
+            !IsEqualGUID(header.ProviderId, kernel_memory) ||
+            !record.UserData ||
+            (header.Flags & (EVENT_HEADER_FLAG_CLASSIC_HEADER |
+                             EVENT_HEADER_FLAG_TRACE_MESSAGE |
+                             EVENT_HEADER_FLAG_STRING_ONLY)) != 0) {
+            return false;
+        }
+        const bool x86 = (header.Flags & EVENT_HEADER_FLAG_32_BIT_HEADER) != 0;
+        const bool x64 = (header.Flags & EVENT_HEADER_FLAG_64_BIT_HEADER) != 0;
+        if (x86 == x64) {
+            return false;
+        }
+        auto data = std::span(static_cast<const std::byte *>(record.UserData),
+                              record.UserDataLength);
+        const auto count = take<std::uint32_t>(data);
+        constexpr std::array page_fields{
+            "WorkingSetPageCount", "CommitPageCount",
+            "VirtualSizeInPages",  "PrivateWorkingSetPageCount",
+            "StoreSizePageCount",  "StoredPageCount",
+            "CommitDebtInPages",   "SharedCommitInPages"};
+        const auto members = event.version == 2 ? page_fields.size() : 4uz;
+        const auto stride = sizeof(std::uint32_t) + members * (x86 ? 4u : 8u);
+        if (!count || data.size() % stride != 0 ||
+            *count != data.size() / stride) {
+            return false;
+        }
+        const auto size = 1 + *count * (1 + members);
+        const auto cost = size * 2 * sizeof(Property);
+        if (size > std::numeric_limits<std::uint16_t>::max() ||
+            properties.values.size() >
+                std::numeric_limits<std::uint32_t>::max() - size) {
+            return false;
+        }
+        scratch.clear();
+        const auto store = [&](std::string name, std::uint64_t value) {
+            const auto id = intern(std::move(name), false);
+            if (!id || cost > remaining(false)) {
+                event.payload_state = PayloadState::budget_exceeded;
+                return false;
+            }
+            scratch.push_back({*id, value});
+            return true;
+        };
+        if (!store("Count", *count)) {
+            return true;
+        }
+        memory_pids.clear();
+        memory_pids.reserve(*count);
+        for (std::uint32_t index = 0; index < *count; ++index) {
+            const auto pid = *take<std::uint32_t>(data);
+            memory_pids.push_back(pid);
+            const auto prefix = process_memory_property(pid, "");
+            if (!store(prefix + "ProcessID", pid)) {
+                return true;
+            }
+            for (const auto *field : std::span(page_fields).first(members)) {
+                const std::uint64_t pages = x86 ? *take<std::uint32_t>(data)
+                                                : *take<std::uint64_t>(data);
+                if (!store(prefix + field, pages)) {
+                    return true;
+                }
+            }
+        }
+        std::ranges::sort(memory_pids);
+        if (std::ranges::adjacent_find(memory_pids) != memory_pids.end()) {
+            return false;
+        }
+        event.first_property =
+            static_cast<std::uint32_t>(properties.values.size());
+        event.property_count = static_cast<std::uint16_t>(size);
+        event.payload_state = PayloadState::decoded;
+        properties.values.insert(properties.values.end(), scratch.begin(),
+                                 scratch.end());
+        account(cost, false);
+        return true;
+    }
+
+    Schema make_schema(EVENT_RECORD &record, bool usb, bool prioritized) {
         ULONG size = static_cast<ULONG>(metadata.size() * sizeof(ULONG64));
         auto *info = reinterpret_cast<TRACE_EVENT_INFO *>(metadata.data());
         auto status = TdhGetEventInformation(&record, 0, nullptr, info, &size);
@@ -571,7 +674,7 @@ struct TdhDecoder::Impl {
                 }
                 return true;
             }
-            auto id = intern(std::move(*name));
+            auto id = intern(std::move(*name), prioritized);
             if (!id) {
                 return false;
             }
@@ -599,10 +702,16 @@ struct TdhDecoder::Impl {
     }
 };
 
-TdhDecoder::TdhDecoder(std::size_t budget, SchemaCache cache)
+TdhDecoder::TdhDecoder(std::size_t budget, SchemaCache cache, bool reserve_analysis)
     : impl_(std::make_unique<Impl>()) {
     impl_->cache_budget = std::min(budget / 16, std::size_t{4} * 1024 * 1024);
     impl_->budget = budget - impl_->cache_budget;
+    // Busy providers can exhaust the store before USB or DXGI properties are retained.
+    impl_->general_budget = impl_->budget;
+    if (reserve_analysis) {
+        impl_->general_budget -= std::min(impl_->budget / 2, std::size_t{32} * 1024 * 1024);
+    }
+    impl_->reduce_gpu_fields = reserve_analysis;
     impl_->cache = cache;
 }
 
@@ -614,9 +723,17 @@ void TdhDecoder::decode(EVENT_RECORD &record, Event &event) {
         return;
     }
     auto &impl = *impl_;
-    if (impl.budget - impl.used < 2 * sizeof(Property) ||
+    if (event.event_id == 2 && impl.decode_process_memory(record, event)) {
+        return;
+    }
+    const bool usb = UsbIndex::is_candidate(event);
+    const bool gpu = GpuRenderIndex::is_candidate(event);
+    const bool reduced_gpu = gpu && impl.reduce_gpu_fields;
+    const bool prioritized = usb || gpu || PresentIndex::is_candidate(event);
+    if (impl.remaining(prioritized) < 2 * sizeof(Property) ||
         impl.properties.values.size() >
             std::numeric_limits<std::uint32_t>::max() - max_usb_fields) {
+        impl.analysis_budget_exceeded |= prioritized;
         event.payload_state = PayloadState::budget_exceeded;
         return;
     }
@@ -631,7 +748,7 @@ void TdhDecoder::decode(EVENT_RECORD &record, Event &event) {
     if (schema != impl.schemas.end()) {
         plan = &schema->second;
     } else {
-        temporary = impl.make_schema(record, UsbIndex::is_candidate(event));
+        temporary = impl.make_schema(record, usb, prioritized);
         const auto cost = sizeof(Key) + sizeof(Schema) + 64 +
                           std::get<9>(*key).size() +
                           temporary.fields.capacity() * sizeof(Field);
@@ -667,17 +784,39 @@ void TdhDecoder::decode(EVENT_RECORD &record, Event &event) {
         }
         const auto *text = std::get_if<std::string>(&*value);
         cost += 2 * sizeof(Property) + (text ? text->capacity() + 1 : 0);
-        if (cost > impl.budget - impl.used) {
+        if (!reduced_gpu && cost > impl.remaining(prioritized)) {
+            impl.analysis_budget_exceeded |= prioritized;
             event.payload_state = PayloadState::budget_exceeded;
             return;
         }
         fields.push_back({field.name, std::move(*value)});
     }
+    if (reduced_gpu) {
+        const auto kind = std::ranges::find_if(fields, [&](const Property &property) {
+            return impl.properties.names[property.name] == "PacketType";
+        });
+        const auto *packet = kind != fields.end() ? std::get_if<std::uint64_t>(&kind->value) : nullptr;
+        const bool render = packet && *packet == 0;
+        std::erase_if(fields, [&](const Property &property) {
+            const std::string_view name = impl.properties.names[property.name];
+            return !std::holds_alternative<std::uint64_t>(property.value) ||
+                (name != "PacketType" &&
+                !(render && (name == "hContext" || name == "hQueuePacketContext" ||
+                  name == "SubmitSequence" || name == "ulQueueSubmitSequence" ||
+                  name == "uliSubmissionId" || name == "uliCompletionId" || name == "InterruptType")));
+        });
+        cost = fields.size() * 2 * sizeof(Property);
+        if (cost > impl.remaining(prioritized)) {
+            impl.analysis_budget_exceeded = true;
+            event.payload_state = PayloadState::budget_exceeded;
+            return;
+        }
+    }
     if (fields.empty()) {
         return;
     }
     event.payload_state =
-        plan->complete && fields.size() == plan->fields.size() && data.empty()
+        !reduced_gpu && plan->complete && fields.size() == plan->fields.size() && data.empty()
             ? PayloadState::decoded
             : PayloadState::partial;
     event.first_property =
@@ -686,7 +825,11 @@ void TdhDecoder::decode(EVENT_RECORD &record, Event &event) {
     impl.properties.values.insert(impl.properties.values.end(),
                                   std::make_move_iterator(fields.begin()),
                                   std::make_move_iterator(fields.end()));
-    impl.used += cost;
+    impl.account(cost, prioritized);
+}
+
+bool TdhDecoder::analysis_budget_exceeded() const {
+    return impl_->analysis_budget_exceeded;
 }
 
 PropertyStore TdhDecoder::take_properties() {

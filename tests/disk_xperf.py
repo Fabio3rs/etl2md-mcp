@@ -1,4 +1,5 @@
 import csv
+import math
 import pathlib
 import re
 import subprocess
@@ -95,6 +96,46 @@ def main(exe, xperf, trace):
             r"^\| (\d+) \| (\d+) \| (\d+) \| (\d+) \| [\d.]+ \| E\d+ \| E\d+ \|$",
             findings, re.MULTILINE)]
         assert bursts == reference_bursts and bursts, (bursts, reference_bursts, findings)
+        # Anchor the independent latency calculation at completion time.
+        width = 20_000_000
+        ranks = ["--view", "timeline", "--metric", "disk.write.ns", "--bucket", "20ms",
+                 "--group-by", "device", "--metrics", "count,observed,p50,p95,p99,max",
+                 "--sort", "p99:desc", "--limit", "10"]
+        ranked = run(exe, "query", trace, *ranks).decode()
+        assert run(exe, "query", index, "--storage", "disk", *ranks).decode() == ranked
+        groups = {}
+        for time, kind, device, _, start, *_ in expected:
+            if kind == "Write":
+                end_ns = time * 1000
+                key = (end_ns // width * width, device)
+                groups.setdefault(key, []).append((end_ns, start))
+        confirmed = 0
+        previous = math.inf
+        for row in re.findall(r"^\| (\d+) \| (\d+) \| (\d+) \| (\d+) \| (\d+) \| "
+                              r"(\d+) \| (\d+) \| (\d+) \| (\d+) \| (E\d+) \| (E\d+) \|$",
+                              ranked, re.MULTILINE):
+            start, stop, device, count, paired, p50, p95, p99, maximum = map(int, row[:9])
+            assert p99 <= previous, ranked
+            previous = p99
+            # The CSV timestamps are quantized to microseconds. A completion
+            # near either boundary can legitimately fall in a different bucket.
+            if any(kind == "Write" and disk == device and
+                   min(abs(time * 1000 - start), abs(time * 1000 - stop)) <= 1000
+                   for time, kind, disk, *_ in expected):
+                continue
+            values = groups[start, device]
+            durations = sorted(end - first * 1000 for end, first in values if first is not None)
+            assert count == len(values) and paired == len(durations), row
+            reference_ranks = [durations[math.ceil(paired * percentile) - 1]
+                               for percentile in (0.5, 0.95, 0.99, 1)]
+            assert all(abs(a - b) <= 1000 for a, b in zip((p50, p95, p99, maximum), reference_ranks)), row
+            assert any((first, last) == row[9:] and int(elapsed) == p99
+                       for end, kind, disk, _, _, elapsed, *_, first, last in actual
+                       if kind == "Write" and int(disk) == device and start <= int(end) < stop
+                       and elapsed != "N/A"), row
+            confirmed += 1
+        assert confirmed > 0, ranked
+        print(f"Matched {confirmed} ranked disk latency windows with xperf.")
         print(f"Matched {len(actual)} disk completions with xperf, including "
               f"{sum(row[4] != 'N/A' for row in actual)} paired starts.")
 

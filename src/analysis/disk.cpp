@@ -168,6 +168,7 @@ DiskIndex::DiskIndex(const CaptureSnapshot &capture, const DiskInput &input,
                 (first.tid == fields.tid || first.tid == unknown_os_id ||
                  fields.tid == unknown_os_id)) {
                 row.started = first.time;
+                timed_kinds_ |= 1U << static_cast<unsigned>(row.kind);
                 if (row.tid == unknown_os_id) {
                     row.tid = first.tid;
                 }
@@ -200,6 +201,87 @@ DiskIndex::DiskIndex(const CaptureSnapshot &capture, const DiskInput &input,
         }
     }
     std::ranges::sort(operations_, {}, &DiskOperation::completed);
+}
+
+DiskIndex::DiskIndex(const CaptureSnapshot &capture, std::stop_token stop) {
+    const auto &metrics = capture.metadata().perf_metrics;
+    const auto complete = [](const PerfMetric &metric) {
+        return metric.type == 2 && metric.name == "block:block_rq_complete";
+    };
+    if (std::ranges::none_of(metrics, complete)) {
+        return;
+    }
+    std::size_t visited = 0;
+    for (const auto &event : capture.events()) {
+        if (visited++ % 4096 == 0 && stop.stop_requested()) {
+            throw std::runtime_error(
+                "CANCELLED: block completion scan cancelled");
+        }
+        const auto *metric = capture.perf_metric(event.source_event);
+        if (event.event_id != 9 || !metric || !complete(*metric)) {
+            continue;
+        }
+        ++candidates_;
+        std::optional<std::uint32_t> device, sectors;
+        std::optional<std::int32_t> error;
+        std::string_view rwbs;
+        for (const auto &property : capture.properties(event)) {
+            const auto name = capture.property_name(property);
+            if (name == "dev" || name == "nr_sector") {
+                if (const auto *value =
+                        std::get_if<std::uint64_t>(&property.value);
+                    value && *value <= UINT32_MAX) {
+                    (name == "dev" ? device : sectors) =
+                        static_cast<std::uint32_t>(*value);
+                }
+            } else if (name == "error") {
+                if (const auto *value =
+                        std::get_if<std::int64_t>(&property.value);
+                    value && *value >= INT32_MIN && *value <= INT32_MAX) {
+                    error = static_cast<std::int32_t>(*value);
+                }
+            } else if (name == "rwbs") {
+                if (const auto *value =
+                        std::get_if<std::string>(&property.value)) {
+                    rwbs = *value;
+                }
+            }
+        }
+        if (rwbs.size() >= 2 && rwbs.front() == 'F' &&
+            std::string_view("WRFDZN").find(rwbs[1]) !=
+                std::string_view::npos) {
+            rwbs.remove_prefix(1);
+        }
+        std::optional<DiskOperationKind> kind;
+        if (rwbs.starts_with('R')) {
+            kind = DiskOperationKind::read;
+        } else if (rwbs.starts_with('W') && !rwbs.starts_with("WZ")) {
+            kind = DiskOperationKind::write;
+        } else if (rwbs.starts_with('F')) {
+            kind = DiskOperationKind::flush;
+        }
+        if (!kind || !device || event.time_ns == unknown_time) {
+            ++undecoded_;
+            continue;
+        }
+        if (operations_.size() == row_limit) {
+            ++omitted_;
+            limited_ = true;
+            continue;
+        }
+        constexpr auto sector_bytes = 512U;
+        const bool transferred = *kind != DiskOperationKind::flush &&
+                                 error == 0 && sectors &&
+                                 *sectors <= UINT32_MAX / sector_bytes;
+        operations_.push_back(
+            {.completed = {event.time_ns, event.sequence},
+             .disk = *device,
+             .bytes = transferred ? *sectors * sector_bytes : 0,
+             .cpu = event.cpu,
+             .kind = *kind,
+             .has_transfer = transferred,
+             .completion_error = error.value_or(INT32_MIN)});
+    }
 }
 
 } // namespace etl2md

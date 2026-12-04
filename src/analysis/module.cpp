@@ -59,6 +59,8 @@ decode_image_prefix(std::span<const std::byte> &payload, unsigned version,
 ModuleIndex::ModuleIndex(const LifetimeIndex &lifetimes,
                          std::vector<ImageRecord> records) {
     std::ranges::sort(records, {}, &ImageRecord::time);
+    items_.reserve(static_cast<std::size_t>(std::ranges::count_if(
+        records, [](const auto &record) { return record.transition != Transition::end; })));
     std::map<std::pair<std::uint32_t, std::uint64_t>, std::uint32_t> active;
     for (auto &record : records) {
         const auto process =

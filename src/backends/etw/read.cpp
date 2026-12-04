@@ -12,6 +12,7 @@
 #include <evntcons.h>
 
 #include <algorithm>
+#include <cstring>
 #include <exception>
 #include <utility>
 
@@ -179,7 +180,7 @@ void retain_file_record(ReadState &state, const Event &event,
                         unsigned pointer_bytes) {
     auto &files = state.files;
     ++files.seen;
-    files.requests += event.opcode == 67 || event.opcode == 68;
+    files.requests += is_file_request_opcode(event.opcode);
     auto &records = files.records;
     if (state.file_retention_limited || records.size() == file_record_limit) {
         return;
@@ -248,8 +249,7 @@ void retain_image(ReadState &state, const Event &event,
     }
     image->path = utf16_payload_text(payload);
     image->time = {event.time_ns, event.sequence};
-    const auto cost =
-        3 * sizeof(ImageRecord) + sizeof(Module) + 80 + 2 * image->path.size();
+    const auto cost = etw_image_record_cost + image->path.capacity() + 1;
     if (cost > state.image_remaining) {
         state.images.clear();
         state.image_over_budget = true;
@@ -477,6 +477,169 @@ void WINAPI on_event(EVENT_RECORD *record) noexcept {
     }
 }
 
+struct SourceStackScan {
+    const Event &target;
+    std::stop_token stop;
+    std::uint64_t frequency{};
+    std::optional<std::int64_t> origin{};
+    std::uint64_t sequence{};
+    StackKey trigger{};
+    std::vector<StackWalkRecord> candidates{};
+    std::vector<std::optional<StackDefinition>> definitions{};
+    std::exception_ptr error{};
+    bool ambiguous{};
+    bool switch_in{};
+};
+
+void retain_source_definition(SourceStackScan &state, std::span<const std::byte> payload,
+                              unsigned version, unsigned pointers, std::int64_t ticks) {
+    if (pointers != 8 || payload.size() < 8 || ticks <= 0) {
+        return;
+    }
+    std::uint64_t key{};
+    std::memcpy(&key, payload.data(), sizeof(key));
+    if (key == 0 || std::ranges::find(state.candidates, key, &StackWalkRecord::cache_key) ==
+                        state.candidates.end()) {
+        return;
+    }
+    auto definition = decode_stack_definition(payload, version, pointers);
+    if (!definition) {
+        return;
+    }
+    definition->arrival_ticks = static_cast<std::uint64_t>(ticks);
+    definition->evidence = state.sequence;
+    const auto position = std::pair{definition->arrival_ticks, definition->evidence};
+    // Buffers can arrive out of timestamp order. Keep the first closing
+    // definition after each reference, including an undecodable boundary.
+    for (std::size_t i = 0; i < state.candidates.size(); ++i) {
+        const auto &walk = state.candidates[i];
+        auto &best = state.definitions[i];
+        if (walk.cache_key == key && position > std::pair{walk.arrival_ticks, walk.evidence} &&
+            (!best || position < std::pair{best->arrival_ticks, best->evidence}) &&
+            stack_definition_matches(*definition, walk.kernel)) {
+            best = *definition;
+        }
+    }
+}
+
+void WINAPI scan_source_stack(EVENT_RECORD *record) noexcept {
+    auto &state = *static_cast<SourceStackScan *>(record->UserContext);
+    if (state.error || state.ambiguous || state.stop.stop_requested()) {
+        return;
+    }
+    try {
+        const auto &header = record->EventHeader;
+        const auto &descriptor = header.EventDescriptor;
+        const auto ticks = header.TimeStamp.QuadPart;
+        if (IsEqualGUID(header.ProviderId, trace_metadata)) {
+            if (!state.origin && descriptor.Opcode == 0 && ticks >= 0) {
+                state.origin = ticks;
+            }
+            return;
+        }
+
+        ++state.sequence;
+        if (!state.origin || (header.Flags & EVENT_HEADER_FLAG_CLASSIC_HEADER) == 0) {
+            return;
+        }
+        const bool definitions_only = !state.definitions.empty();
+        const bool trigger = state.sequence == state.target.sequence;
+        const bool sample = state.target.profile_state == ProfileState::decoded;
+        const bool inline_walk = descriptor.Opcode == stack_walk_opcode;
+        const bool reference = sample &&
+            (descriptor.Opcode == stack_key_kernel || descriptor.Opcode == stack_key_user);
+        const bool definition = descriptor.Opcode == stack_key_delete || descriptor.Opcode == stack_key_rundown;
+        if (definitions_only ? !definition : !trigger && !inline_walk && !reference) {
+            return;
+        }
+        if ((definitions_only || !trigger) && !IsEqualGUID(header.ProviderId, stack_provider)) {
+            return;
+        }
+        const auto cpu = (header.Flags & EVENT_HEADER_FLAG_PROCESSOR_INDEX) != 0
+                             ? record->BufferContext.ProcessorIndex
+                             : record->BufferContext.ProcessorNumber;
+        if (!definitions_only && cpu != state.target.cpu) {
+            return;
+        }
+        if (!record->UserData) {
+            return;
+        }
+        const auto payload = std::span(static_cast<const std::byte *>(record->UserData),
+                                       record->UserDataLength);
+        const bool x86 = (header.Flags & EVENT_HEADER_FLAG_32_BIT_HEADER) != 0;
+        const bool x64 = (header.Flags & EVENT_HEADER_FLAG_64_BIT_HEADER) != 0;
+        const auto pointers = x86 == x64 ? 0U : x86 ? 4U : 8U;
+        if (definitions_only) {
+            retain_source_definition(state, payload, descriptor.Version, pointers, ticks);
+            return;
+        }
+        if (trigger) {
+            const auto &event = state.target;
+            if (normalize_guid(header.ProviderId) != event.provider ||
+                descriptor.Opcode != event.opcode || descriptor.Version != event.version ||
+                relative_counter_ns(ticks, *state.origin, state.frequency) != event.time_ns) {
+                return;
+            }
+            if (sample) {
+                const auto decoded = decode_profile_sample(payload, pointers, descriptor.Version);
+                if (decoded && decoded->thread_id == event.sample.thread_id &&
+                    decoded->instruction_pointer == event.sample.instruction_pointer &&
+                    static_cast<std::uint64_t>(ticks) == event.sample_ticks) {
+                    state.trigger = {event.sample_ticks, decoded->thread_id, event.cpu};
+                }
+                return;
+            }
+            if (state.switch_in) {
+                const auto threads = decode_cswitch(payload, descriptor.Version);
+                if (ticks > 0 && threads.valid() && threads.incoming != 0 &&
+                    threads.incoming != threads.outgoing) {
+                    state.trigger = {static_cast<std::uint64_t>(ticks), threads.incoming, event.cpu};
+                }
+                return;
+            }
+            std::span<const std::byte> unused_path;
+            const auto file = decode_file_record(event, payload, pointers, unused_path);
+            if (file.is_request() && file.key != 0 && file.tid != unknown_os_id && file.tid != 0) {
+                state.trigger = {static_cast<std::uint64_t>(ticks), file.tid, event.cpu};
+            }
+            return;
+        }
+
+        if (payload.size() < 16) {
+            return;
+        }
+        std::int64_t source_ticks{};
+        std::memcpy(&source_ticks, payload.data(), sizeof(source_ticks));
+        if (sample ? static_cast<std::uint64_t>(source_ticks) != state.target.sample_ticks
+                   : relative_counter_ns(source_ticks, *state.origin, state.frequency) != state.target.time_ns) {
+            return;
+        }
+        auto walk = inline_walk ? decode_stack_walk(payload, descriptor.Version, pointers)
+                   : ticks > 0 ? decode_stack_reference(payload, descriptor.Version, pointers,
+                                                         descriptor.Opcode == stack_key_kernel)
+                               : std::nullopt;
+        if (walk && (!sample || walk->key.tid == state.target.sample.thread_id)) {
+            if (state.candidates.size() == 16) {
+                state.ambiguous = true;
+                return;
+            }
+            walk->key.cpu = static_cast<std::uint16_t>(cpu);
+            walk->evidence = state.sequence;
+            if (walk->cache_key) {
+                walk->arrival_ticks = static_cast<std::uint64_t>(ticks);
+            }
+            state.candidates.push_back(std::move(*walk));
+        }
+    } catch (...) {
+        state.error = std::current_exception();
+    }
+}
+
+ULONG WINAPI on_stack_scan_buffer(EVENT_TRACE_LOGFILEW *buffer) noexcept {
+    const auto &scan = *static_cast<SourceStackScan *>(buffer->Context);
+    return !scan.error && !scan.ambiguous && !scan.stop.stop_requested();
+}
+
 ULONG WINAPI on_buffer(EVENT_TRACE_LOGFILEW *log) noexcept {
     auto &state = *static_cast<ReadState *>(log->Context);
     ++state.buffers_read;
@@ -484,11 +647,148 @@ ULONG WINAPI on_buffer(EVENT_TRACE_LOGFILEW *log) noexcept {
            !state.stop.stop_requested();
 }
 
+Result<void> scan_stack_source(const std::filesystem::path &path, SourceStackScan &state) {
+    if (state.stop.stop_requested()) {
+        return std::unexpected("CANCELLED: stack lookup cancelled");
+    }
+    state.sequence = 0;
+    state.origin.reset();
+    auto name = path.wstring();
+    EVENT_TRACE_LOGFILEW log{};
+    log.LogFileName = name.data();
+    log.ProcessTraceMode = PROCESS_TRACE_MODE_EVENT_RECORD | PROCESS_TRACE_MODE_RAW_TIMESTAMP;
+    log.Context = &state;
+    log.EventRecordCallback = scan_source_stack;
+    log.BufferCallback = on_stack_scan_buffer;
+    Trace trace;
+    trace.handle = OpenTraceW(&log);
+    if (trace.handle == INVALID_PROCESSTRACE_HANDLE) {
+        return std::unexpected("INPUT_ERROR: OpenTraceW failed (" + std::to_string(GetLastError()) + ")");
+    }
+    const auto &header = log.LogfileHeader;
+    if (header.ReservedFlags == clock_filetime && header.StartTime.QuadPart > 0 &&
+        state.frequency == filetime_frequency) {
+        state.origin = header.StartTime.QuadPart;
+    } else if (header.ReservedFlags != clock_qpc ||
+               header.PerfFreq.QuadPart <= 0 ||
+               static_cast<std::uint64_t>(header.PerfFreq.QuadPart) != state.frequency) {
+        return std::unexpected("STACK_UNAVAILABLE: source ETL clock differs from the capture");
+    }
+    const auto status = ProcessTrace(&trace.handle, 1, nullptr, nullptr);
+    if (state.stop.stop_requested()) {
+        return std::unexpected("CANCELLED: stack lookup cancelled");
+    }
+    if (state.error) {
+        std::rethrow_exception(state.error);
+    }
+    if (state.ambiguous) {
+        return std::unexpected("STACK_UNAVAILABLE: too many stack records match the timestamp");
+    }
+    if (status != ERROR_SUCCESS) {
+        return std::unexpected("INPUT_ERROR: ProcessTrace failed (" + std::to_string(status) + ")");
+    }
+    return {};
+}
+
 } // namespace
 
-Result<CaptureInput> read_etl(const std::filesystem::path &path,
-                              std::size_t max_store_bytes, std::stop_token stop,
-                              SchemaCache schema_cache, EventBacking backing) {
+Result<SourceStack> read_etl_source_stack(const std::filesystem::path &path,
+                                         const CaptureSnapshot &capture, const Event &event,
+                                         std::stop_token stop) {
+    const auto raw_clock_hz = capture.metadata().raw_clock_hz;
+    const bool sample = event.profile_state == ProfileState::decoded && event.sample_ticks != 0;
+    const bool file_request = is_file_record(event) && is_file_request_opcode(event.opcode);
+    const bool switch_in = event.opcode == cswitch_opcode && event.provider == normalize_guid(thread_provider);
+    if ((!sample && !file_request && !switch_in) || event.time_ns == unknown_time || raw_clock_hz == 0) {
+        return std::unexpected("STACK_UNAVAILABLE: expected a FileIo request, CPU sample or CSwitch with a raw timestamp");
+    }
+    if (stop.stop_requested()) {
+        return std::unexpected("CANCELLED: stack lookup cancelled");
+    }
+    std::error_code ec;
+    const auto original_size = std::filesystem::file_size(path, ec);
+    if (ec) {
+        return std::unexpected("INPUT_ERROR: cannot read source ETL size");
+    }
+    const auto original_modified = std::filesystem::last_write_time(path, ec);
+    if (ec) {
+        return std::unexpected("INPUT_ERROR: cannot read source ETL timestamp");
+    }
+    SourceStackScan state{.target = event, .stop = stop, .frequency = raw_clock_hz, .switch_in = switch_in};
+    if (auto scan = scan_stack_source(path, state); !scan) {
+        return std::unexpected(scan.error());
+    }
+    std::vector<StackDefinition> definitions;
+    if (state.trigger.ticks && std::ranges::any_of(state.candidates, [](const auto &walk) {
+            return walk.cache_key != 0;
+        })) {
+        state.definitions.resize(state.candidates.size());
+        if (auto scan = scan_stack_source(path, state); !scan) {
+            return std::unexpected(scan.error());
+        }
+        for (auto &definition : state.definitions) {
+            if (definition) {
+                definitions.push_back(std::move(*definition));
+            }
+        }
+    }
+    if (std::filesystem::file_size(path, ec) != original_size || ec ||
+        std::filesystem::last_write_time(path, ec) != original_modified || ec) {
+        return std::unexpected("INPUT_CHANGED: ETL changed during stack lookup");
+    }
+    if (state.trigger.ticks == 0) {
+        return std::unexpected("STACK_UNAVAILABLE: could not verify the event in the source ETL");
+    }
+    if (sample) {
+        const StackIndex stacks(capture, std::move(state.candidates),
+                                std::move(definitions), 64 * 1024);
+        if (const auto *link = stacks.for_sample(event.sequence)) {
+            const auto &stack_path = *stacks.path(link->stack);
+            return SourceStack{link->walk, stack_path.first_definition, stack_path.first_user_walk,
+                               stack_path.first_user_definition, state.trigger.tid, stack_path.frames,
+                               link->fragment};
+        }
+        return std::unexpected("STACK_UNAVAILABLE: no unambiguous source stack matches the CPU sample");
+    }
+    auto pid = event.header_pid;
+    std::uint32_t process{};
+    if (switch_in) {
+        // CSwitch header identity can be absent or describe another thread.
+        const EventTime time{event.time_ns, event.sequence};
+        const auto &identities = capture.identities();
+        const auto tid = identities.at(EntityKind::thread, state.trigger.tid, time);
+        const auto *thread = identities.by_id(EntityKind::thread, tid);
+        pid = thread ? thread->owner_pid : unknown_os_id;
+        if (thread && thread->owner_instance != 0 &&
+            thread->owner_instance == identities.at(EntityKind::process, pid, time)) {
+            process = thread->owner_instance;
+        }
+    }
+    StackWalkRecord *selected = nullptr;
+    for (auto &walk : state.candidates) {
+        if (walk.key != state.trigger ||
+            (pid != unknown_os_id && walk.pid != pid)) {
+            continue;
+        }
+        if (selected && selected->frames != walk.frames) {
+            return std::unexpected("STACK_UNAVAILABLE: multiple different inline stacks match the event and thread");
+        }
+        selected = &walk;
+    }
+    if (!selected) {
+        return std::unexpected(switch_in ? "STACK_UNAVAILABLE: no inline stack matches the incoming thread"
+                                         : "STACK_UNAVAILABLE: no inline stack matches the request");
+    }
+    return SourceStack{.walk = selected->evidence, .tid = selected->key.tid,
+                       .frames = std::move(selected->frames), .switch_in = switch_in, .process = process};
+}
+
+namespace {
+
+Result<CaptureInput> read_etl_pass(const std::filesystem::path &path,
+                                   std::size_t max_store_bytes, std::stop_token stop,
+                                   SchemaCache schema_cache, EventBacking backing,
+                                   bool reserve_analysis, bool &retry) {
     if (stop.stop_requested()) {
         return std::unexpected("CANCELLED: ETL read cancelled");
     }
@@ -517,7 +817,7 @@ Result<CaptureInput> read_etl(const std::filesystem::path &path,
                   (sizeof(Event) + sizeof(std::size_t));
     ReadState state{
         .events = RecordStore<Event>{backing},
-        .decoder = TdhDecoder(property_budget, schema_cache),
+        .decoder = TdhDecoder(property_budget, schema_cache, reserve_analysis),
         .lifecycle = {},
         .walks = {},
         .definitions = {},
@@ -601,6 +901,7 @@ Result<CaptureInput> read_etl(const std::filesystem::path &path,
         std::filesystem::last_write_time(path, ec) != modified || ec) {
         return std::unexpected("INPUT_CHANGED: ETL changed during ingestion");
     }
+    retry = !reserve_analysis && state.decoder.analysis_budget_exceeded();
     state.scheduler.ready_budget = state.ready_budget;
     return CaptureInput{
         {.start_filetime =
@@ -634,6 +935,21 @@ Result<CaptureInput> read_etl(const std::filesystem::path &path,
         std::move(state.disk),
         std::move(state.files),
     };
+}
+
+} // namespace
+
+Result<CaptureInput> read_etl(const std::filesystem::path &path,
+                              std::size_t max_store_bytes, std::stop_token stop,
+                              SchemaCache schema_cache, EventBacking backing) {
+    bool retry = false;
+    {
+        auto first = read_etl_pass(path, max_store_bytes, stop, schema_cache, backing, false, retry);
+        if (!first || !retry) {
+            return first;
+        }
+    }
+    return read_etl_pass(path, max_store_bytes, stop, schema_cache, backing, true, retry);
 }
 
 } // namespace etl2md

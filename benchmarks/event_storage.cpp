@@ -1,9 +1,5 @@
 #include "etl2md/index.hpp"
-
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-
-#include <psapi.h>
+#include "process_memory.hpp"
 
 #include <chrono>
 #include <iostream>
@@ -28,18 +24,17 @@ int main(int argc, char **argv) {
         std::cerr << capture.error() << '\n';
         return 1;
     }
-    PROCESS_MEMORY_COUNTERS_EX memory{};
-    if (!GetProcessMemoryInfo(
-            GetCurrentProcess(),
-            reinterpret_cast<PROCESS_MEMORY_COUNTERS *>(&memory),
-            sizeof(memory))) {
-        std::cerr << "GetProcessMemoryInfo failed\n";
+    ProcessMemoryPeaks peaks;
+    try {
+        peaks = process_memory_peaks();
+    } catch (const std::exception &error) {
+        std::cerr << error.what() << '\n';
         return 1;
     }
     std::cout << "mode,events,revision,open_ms,peak_working_set_bytes,peak_"
                  "commit_bytes\n"
               << mode << ',' << capture->events().size() << ','
               << capture->revision() << ',' << elapsed.count() << ','
-              << memory.PeakWorkingSetSize << ',' << memory.PeakPagefileUsage
+              << *peaks.resident_bytes << ',' << *peaks.commit_bytes
               << '\n';
 }

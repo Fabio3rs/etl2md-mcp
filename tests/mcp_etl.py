@@ -159,6 +159,22 @@ def main(executable, generator):
             tools = {entry["name"]: entry for entry in request("tools/list", {})["tools"]}
             assert tools.keys() == {"open_capture", "describe", "close_capture", "query",
                                     "export", "inspect", "compare"}, tools.keys()
+            tool_fields = {name: tools[name]["inputSchema"]["properties"]
+                           for name in ("query", "export", "compare")}
+            filter_fields = {name: set(fields["filter"]["properties"])
+                             for name, fields in tool_fields.items()}
+            assert {"fd", "usb_pipe"} <= filter_fields["query"] - filter_fields["export"]
+            assert {"stack", "thread", "module"} <= filter_fields["export"] - filter_fields["compare"]
+            assert {"perf_event", "text", "where", "fields"} <= filter_fields["compare"]
+            options = tool_fields["query"]["options"]["properties"]
+            for spec in (tool_fields["query"]["view"], tool_fields["query"]["metrics"]["items"],
+                         options["metric"], options["rule"]):
+                assert spec["type"] == "string" and "enum" not in spec
+            assert "perf.stat.delta" in tool_fields["compare"]["metric"]["enum"]
+            open_fields = tools["open_capture"]["inputSchema"]["properties"]
+            for field in ("path", "index"):
+                assert open_fields[field]["minLength"] == 1
+                assert open_fields[field]["maxLength"] == 4096
             for name in ("inspect", "query", "compare"):
                 budget = tools[name]["inputSchema"]["properties"]["max_tokens"]
                 assert "Approximate budget" in budget["description"], budget
@@ -166,13 +182,23 @@ def main(executable, generator):
             assert "INPUT_DENIED" in tool("open_capture", {"path": r"\\server\trace.etl"}, error=True)
             opened = tool("open_capture", {"path": trace.name})
             capture = re.search(r"^Capture: (C\d+)$", opened, re.MULTILINE).group(1)
+            assert "VIEW_UNAVAILABLE" in tool("compare", {
+                "baseline": capture, "candidate": capture, "view": "overview",
+                "metric": "perf.stat.delta", "baseline_perf_event": 1, "candidate_perf_event": 1,
+            }, error=True)
             assert "Retained event headers: 128" in opened, opened
             described = tool("describe", {"capture": capture})
             verify_artifact(described)
-            assert re.search(r"^Views: overview, providers, processes, threads, modules, events, timeline$",
+            assert re.search(r"^Views: overview, providers, processes, threads, modules, events, timeline, diagnose$",
                              described, re.MULTILINE), described
             assert "Decoded CPU samples: 0/0\n" in described, described
             assert "Timeline metrics (options.metric): events." in described, described
+            assert "VIEW_UNAVAILABLE" in tool("query", {"capture": capture, "view": "unknown.view"}, error=True)
+            for query in ({"view": "timeline", "options": {"metric": "unknown.metric"}},
+                          {"view": "findings", "options": {"rule": "unknown.rule"}},
+                          {"view": "timeline", "metrics": ["unknown.measure"]},
+                          {"view": "timeline", "sort": [{"field": "unknown.sort", "order": "desc"}]}):
+                assert "INVALID_ARGUMENT" in tool("query", {"capture": capture, **query}, error=True)
 
             arguments = dict(capture=capture, view="events", limit=100,
                              filter=dict(provider=provider, event_id=3))
@@ -377,7 +403,13 @@ def main(executable, generator):
                                   tool("open_capture", {"path": typed_index.name, "storage": "disk"}), re.M)[1]
             comparison = {"baseline": baseline, "candidate": candidate, "view": "overview",
                           "baseline_work": "10", "candidate_work": "5", "limit": 1}
-            compared = tool("compare", comparison)
+            compared_result = request("tools/call", dict(name="compare", arguments=comparison))
+            assert not compared_result["isError"]
+            compared = compared_result["content"][0]["text"]
+            compact = compared_result["structuredContent"]
+            assert "rows" not in compact
+            assert compact["matched_count"] == 8 and compact["returned_count"] == 1
+            assert compact["baseline"]["capture"] == baseline and compact["candidate"]["capture"] == candidate
             verify_artifact(compared)
             assert "BUDGET_EXCEEDED" in tool("compare", comparison | {"max_tokens": 5},
                                              error=True)
@@ -386,11 +418,20 @@ def main(executable, generator):
                                     "--limit", "1").stdout.decode()
             normalize_compare = lambda page: re.sub(r"^(Artifact|Next cursor): .+\n", "", page, flags=re.M)
             assert normalize_compare(compared) == normalize_compare(comparison_cli), compared
-            assert "| Timed events | 5 | 5 | 0 | 0% | equal | 0.5 | 1 | 100% |" in compared
+            assert "| Timed events | 5 | 5 | 0 | 0% | equal | 1 | 0.5 | 1 | 0.5 | 100% |" in compared
             compare_cursor = re.search(r"^Next cursor: (.+)$", compared, re.M)[1]
-            following = tool("compare", comparison | {"cursor": compare_cursor, "max_tokens": 900})
+            assert compact["next_cursor"] == compare_cursor
+            follow_result = request("tools/call", dict(name="compare", arguments=comparison |
+                {"cursor": compare_cursor, "max_tokens": 900, "include_rows": True}))
+            assert not follow_result["isError"], follow_result
+            following = follow_result["content"][0]["text"]
             verify_artifact(following)
             assert "| CPU samples | N/A | N/A |" in following
+            follow_metadata = follow_result["structuredContent"]
+            [cpu] = follow_metadata["rows"]
+            assert cpu["metric"] == "cpu.samples" and cpu["status"] == "unavailable"
+            assert cpu["delta"] is None and cpu["baseline"]["value"] is None
+            assert follow_metadata["followups"] == []
             assert "INVALID_CURSOR" in tool("compare", comparison | {"baseline": candidate,
                 "candidate": baseline, "cursor": compare_cursor}, error=True)
             tool("close_capture", {"capture": candidate})
@@ -481,14 +522,361 @@ def main(executable, generator):
             invoke(executable, "index", usb_trace, "--out", usb_index)
             assert usb_index.read_bytes().startswith(b"ETL2MDI1")
             assert invoke(executable, "query", usb_index, "--view", "usb.io").stdout.decode() == usb_cli
+            latency_fields = ["count", "observed", "p99", "known_status", "failures"]
+            latency_options = ("--view", "timeline", "--metric", "usb.transfer.ns",
+                               "--bucket-ns", "1000000000000",
+                               "--metrics", ",".join(latency_fields), "--sort", "p99:desc")
+            usb_latency = invoke(executable, "query", usb_trace, *latency_options).stdout.decode()
+            expected = [(int(row[1].split("|")[3]), index)
+                        for index, row in enumerate(usb_rows[:2])]
+            p99, selected = max(expected)
+            durations = [duration for duration, _ in expected]
+            histogram_bounds = list(map(str, sorted({0, min(durations)})))
+            counts = [0] * (len(histogram_bounds) + 1)
+            for duration in durations:
+                counts[sum(duration > int(bound) for bound in histogram_bounds)] += 1
+            histogram_options = ("--histogram-bounds", ",".join(histogram_bounds))
+            dispatch, completion = ("E1", "E2") if selected == 0 else ("E3", "E4")
+            assert f"| 4 | 2 | {p99} | 4 | 1 | {dispatch} | {completion} |" in usb_latency
+            assert invoke(executable, "query", usb_index, *latency_options).stdout.decode() == usb_latency
             for usb_source in (usb_trace, usb_index):
                 opened = tool("open_capture", {"path": usb_source.name})
                 usb_handle = re.search(r"^Capture: (C\d+)$", opened, re.MULTILINE)[1]
                 assert "usb.io" in tool("describe", {"capture": usb_handle})
                 usb_args = {"capture": usb_handle, "view": "usb.io"}
-                details = tool("describe", usb_args)
+                described_usb = request("tools/call", {"name": "describe", "arguments": usb_args})
+                details = described_usb["content"][0]["text"]
                 verify_artifact(details)
-                assert "4 decoded operations" in details and "duration_desc" in details
+                info = described_usb["structuredContent"]
+                assert info["available"] and info["time_anchor"] == "completion"
+                assert "usb_pipe" in info["filters"] and "pid" not in info["filters"]
+                assert "duration_desc" in info["sort"] and "p99" in info["group_sort_fields"]
+                assert set(info["metrics"]) == {"operations", "duration_ns", "transferred_bytes", "failures"}
+                assert info["coverage"] == {"operations": "4", "known_durations": "2",
+                    "known_bytes": "3", "known_status": "4", "failures": "1",
+                    "unmatched_dispatches": "3", "undecoded": "1", "omitted": "0"}
+                assert "operations=4 | known_durations=2" in details
+                scoped_description = request("tools/call", {"name": "describe", "arguments": {
+                    "capture": usb_handle, "view": "timeline", "metric": "usb.completion.interval.ns"}})
+                assert not scoped_description["isError"], scoped_description
+                scoped_capabilities = scoped_description["structuredContent"]
+                assert scoped_capabilities["filters"] == info["filters"]
+                assert scoped_capabilities["unit"] == "ns"
+                assert scoped_capabilities["aggregation_kind"] == "duration"
+                assert scoped_capabilities["time_anchor"] == "later_completion"
+                assert scoped_capabilities["value_type"] == "uint64"
+                assert "pipe" in scoped_capabilities["group_by"] and "p99" in scoped_capabilities["sort_fields"]
+                assert {"observed", "p99", "max"} <= set(scoped_capabilities["metrics"])
+                assert scoped_capabilities["histogram"] == {"max_bounds": 8, "upper_inclusive": True}
+                [starter] = scoped_capabilities["followups"]
+                assert starter["arguments"]["group_by"] == ["pipe"] and "max" in starter["arguments"]["metrics"]
+                assert "Grouped by pipe" in tool(starter["tool"], starter["arguments"])
+                described_cli = invoke(executable, "describe", usb_source, "--view", "timeline",
+                                       "--metric", "usb.completion.interval.ns").stdout.decode()
+                assert re.sub(r"^Artifact: .+\n", "", scoped_description["content"][0]["text"], flags=re.M) == described_cli
+                assert "Unit: ns | Kind: duration | Time anchor: later_completion" in described_cli
+                latency = request("tools/call", {"name": "query", "arguments": {
+                    "capture": usb_handle, "view": "timeline",
+                    "options": {"metric": "usb.transfer.ns", "bucket_ns": "1000000000000"},
+                    "metrics": latency_fields, "sort": [{"field": "p99", "order": "desc"}],
+                    "include_rows": True}})
+                assert not latency["isError"], latency
+                assert re.sub(r"^Artifact: .+\n", "", latency["content"][0]["text"], flags=re.M) == usb_latency
+                summary = latency["structuredContent"]
+                assert summary["timeline_unit"] == "ns"
+                assert summary["rows"][0]["dispatch_evidence"] == dispatch
+                hist_args = {"capture": usb_handle, "view": "timeline", "metrics": ["count"],
+                             "include_rows": True, "options": {"metric": "usb.transfer.ns",
+                                 "bucket_ns": "1000000000000", "histogram_bounds": histogram_bounds}}
+                histogram = request("tools/call", {"name": "query", "arguments": hist_args})
+                assert not histogram["isError"], histogram
+                bins = histogram["structuredContent"]
+                assert bins["histogram_bounds"] == histogram_bounds
+                [row] = bins["rows"]
+                assert row["histogram_counts"] == list(map(str, counts))
+                assert row["metrics"] == {"observed": "2", "count": "4"}
+                histogram_cli = invoke(executable, "query", usb_source, *latency_options[:-4],
+                                       "--metrics", "count", *histogram_options).stdout.decode()
+                assert " | ".join(("4", "2", " / ".join(map(str, counts)))) in histogram_cli
+                assert re.sub(r"^Artifact: .+\n", "", histogram["content"][0]["text"], flags=re.M) == histogram_cli
+                default_histogram = invoke(executable, "query", usb_source, *latency_options[:-4],
+                                           *histogram_options).stdout.decode()
+                assert "Histogram counts" in default_histogram and " / ".join(map(str, counts)) in default_histogram
+                hist_args["options"]["histogram_bounds"] = ["4", "4"]
+                invalid = request("tools/call", {"name": "query", "arguments": hist_args})
+                assert invalid["isError"] and "strictly increasing" in invalid["content"][0]["text"]
+                hist_args["options"] = {"metric": "events", "histogram_bounds": ["4"]}
+                invalid = request("tools/call", {"name": "query", "arguments": hist_args})
+                assert invalid["isError"] and "scalar observations" in invalid["content"][0]["text"]
+                assert [step["arguments"]["id"] for step in summary["followups"]
+                        if step["tool"] == "inspect"] == [dispatch, completion]
+                [drill] = [step["arguments"] for step in summary["followups"]
+                            if step["arguments"].get("view") == "usb.io"]
+                assert "Selected USB completions: 4" in tool("query", drill)
+                rule = "usb.transfer.latency.v1"
+                descriptions = request("tools/call", {"name": "describe", "arguments": {
+                    "capture": usb_handle, "view": "findings"}})["structuredContent"]["finding_rules"]
+                [described_rule] = [entry for entry in descriptions if entry["rule"] == rule]
+                assert {"usb_device", "usb_pipe", "usb_status"} <= set(described_rule["filters"])
+                failure_rule = "usb.transfer.failure.v1"
+                [described_failures] = [entry for entry in descriptions if entry["rule"] == failure_rule]
+                assert "usb_pipe" in described_failures["filters"] and "usb_status" not in described_failures["filters"]
+                diagnosis = request("tools/call", {"name": "query", "arguments": {"capture": usb_handle,
+                                                                                 "view": "diagnose"}})
+                diagnosed = diagnosis["structuredContent"]
+                [usb_diagnosis] = [row for row in diagnosed["diagnosis"] if row["rule"] == failure_rule]
+                failure_coverage = {"failed_completions": "1", "decoded_completions": "4",
+                                    "capture_undecoded": "1", "capture_omitted": "0"}
+                assert usb_diagnosis["state"] == "observation" and usb_diagnosis["measurement"] == "1"
+                assert usb_diagnosis["evidence"] == "E4" and usb_diagnosis["usb_failure_coverage"] == failure_coverage
+                [failure_action] = [step for step in diagnosed["followups"]
+                                    if step["arguments"].get("options", {}).get("rule") == failure_rule]
+                failure_args = failure_action["arguments"]
+                failures = request("tools/call", {"name": failure_action["tool"], "arguments": failure_args})
+                assert not failures["isError"], failures
+                failure_cli = invoke(executable, "query", usb_source, "--view", "findings",
+                                     "--rule", failure_rule, "--limit", "3").stdout.decode()
+                assert re.sub(r"^Artifact: .+\n", "", failures["content"][0]["text"], flags=re.M) == failure_cli
+                assert "| 0xc0000001 | 0xc0000001 | E3 | E4 |" in failure_cli
+                failure_info = failures["structuredContent"]
+                assert failure_info["usb_failure_coverage"] == failure_coverage and failure_info["matched_count"] == 1
+                [pipe_action] = [step for step in failure_info["followups"]
+                                 if step["arguments"].get("group_by") == ["pipe"]]
+                ranked_failures = request("tools/call", {"name": pipe_action["tool"], "arguments": pipe_action["arguments"]})
+                [failed_pipe_row] = ranked_failures["structuredContent"]["rows"]
+                assert failed_pipe_row["metrics"]["count"] == "1" and failed_pipe_row["evidence"] == "E4"
+                below = request("tools/call", {"name": "query", "arguments": failure_args | {
+                    "options": {"rule": failure_rule, "threshold": "2"}}})["structuredContent"]
+                assert below["matched_count"] == 0 and below["usb_failure_coverage"] == failure_coverage
+                failed_device, failed_pipe = re.search(r"\| (\d+) \| (\d+) \|$", usb_rows[1][1]).groups()
+                finding_args = {
+                    "capture": usb_handle, "view": "findings",
+                    "filter": {"usb_provider": "ucx", "usb_device": failed_device,
+                               "usb_pipe": failed_pipe, "usb_transfer": "bulk_or_interrupt", "usb_status": "failed"},
+                    "options": {"rule": rule, "threshold": "1", "min_samples": "1"},
+                }
+                finding = request("tools/call", {"name": "query", "arguments": finding_args})
+                assert not finding["isError"], finding
+                finding_cli = invoke(executable, "query", usb_source, "--view", "findings",
+                                     "--rule", rule, "--threshold", "1", "--min-samples", "1",
+                                     "--usb-provider", "ucx", "--usb-device", failed_device,
+                                     "--usb-pipe", failed_pipe, "--usb-transfer", "bulk_or_interrupt",
+                                     "--usb-status", "failed").stdout.decode()
+                assert "Observations: 1 | Candidates: 1" in finding_cli
+                assert re.sub(r"^Artifact: .+\n", "", finding["content"][0]["text"], flags=re.M) == finding_cli
+                actions = finding["structuredContent"]["followups"]
+                dispatch_action, completion_action = [step["arguments"] for step in actions if step["tool"] == "inspect"]
+                assert [dispatch_action["id"], completion_action["id"]] == ["E3", "E4"]
+                assert set(dispatch_action["fields"]) <= set(completion_action["fields"])
+                assert "fid_IRP_NtStatus" in completion_action["fields"] and "fid_IRP_NtStatus" not in dispatch_action["fields"]
+                for evidence in (dispatch_action, completion_action):
+                    assert {"fid_UcxController", "fid_UsbDevice", "fid_PipeHandle", "fid_IRP_Ptr", "fid_URB_Ptr"} <= set(evidence["fields"])
+                    page = tool("inspect", evidence)
+                    assert f'| {evidence["id"]} |' in page and "| Properties |" not in page
+                    assert "fid&#95;URB&#95;TransferBufferLength" in page
+                    assert f'| {evidence["id"]} | {evidence["time_ns"]} |' in page
+                wrong_time = completion_action | {"time_ns": str(int(completion_action["time_ns"]) + 1)}
+                assert "EVENT_NOT_FOUND" in tool("inspect", wrong_time, error=True)
+                [detail] = [step["arguments"] for step in actions if step["arguments"].get("view") == "usb.io"]
+                assert all(detail["filter"][key] == value for key, value in finding_args["filter"].items())
+                assert "Selected USB completions: 1" in tool("query", detail)
+                finding_args["filter"] = {**finding_args["filter"], "usb_provider": "usbport"}
+                assert "Observations: 0 | Candidates: 0" in tool("query", finding_args)
+                usb_comparison = {
+                    "baseline": usb_handle, "candidate": usb_handle,
+                    "view": "overview", "metric": "usb.transfer.ns", "percentile": "p99",
+                    "filter": {"usb_provider": "ucx", "usb_transfer": "bulk_or_interrupt"},
+                    "include_rows": True,
+                }
+                compared = request("tools/call", {"name": "compare", "arguments": usb_comparison})
+                assert not compared["isError"], compared
+                compared_md = compared["content"][0]["text"]
+                verify_artifact(compared_md)
+                cli = invoke(executable, "compare", usb_source, usb_source,
+                             "--metric", "usb.transfer.ns", "--percentile", "p99",
+                             "--usb-provider", "ucx", "--usb-transfer", "bulk_or_interrupt").stdout.decode()
+                assert normalize_compare(compared_md) == cli
+                compared_info = compared["structuredContent"]
+                assert compared_info["baseline"]["usb_coverage"] == {
+                    "undecoded": "1", "omitted": "0", "unmatched_dispatches": "3",
+                }
+                compared_row, = compared_info["rows"]
+                expected_side = {"value": str(p99), "records": "4", "observed": "2",
+                                 "evidence": [dispatch, completion]}
+                assert compared_row["unit"] == "ns" and compared_row["baseline"] == expected_side
+                assert compared_row["candidate"] == expected_side and compared_row["delta"] == "0"
+                first_ns, second_ns = (int(row[0]) for row in usb_rows[:2])
+                cadence_opts = ("--view", "timeline", "--metric", "usb.completion.interval.ns",
+                                "--usb-device", device, "--usb-pipe", pipe,
+                                "--from-ns", str(second_ns), "--to-ns", str(second_ns + 1),
+                                "--bucket-ns", "1", "--metrics", "count,observed,p99", "--sort", "p99:desc")
+                cadence_cli = invoke(executable, "query", usb_source, *cadence_opts).stdout.decode()
+                assert f"| 1 | 1 | {second_ns - first_ns} | E2 | E4 |" in cadence_cli
+                cadence_args = {"capture": usb_handle, "view": "timeline", "include_rows": True,
+                                "options": {"metric": "usb.completion.interval.ns", "bucket_ns": "1"},
+                                "metrics": ["count", "observed", "p99"], "sort": [{"field": "p99", "order": "desc"}],
+                                "filter": {"usb_device": device, "usb_pipe": pipe, "from_ns": str(second_ns),
+                                           "to_ns": str(second_ns + 1)}}
+                cadence = request("tools/call", {"name": "query", "arguments": cadence_args})
+                assert not cadence["isError"], cadence
+                assert re.sub(r"^Artifact: .+\n", "", cadence["content"][0]["text"], flags=re.M) == cadence_cli
+                cadence_info = cadence["structuredContent"]
+                assert cadence_info["rows"][0]["previous_completion_evidence"] == "E2"
+                assert [step["arguments"]["id"] for step in cadence_info["followups"]
+                        if step["tool"] == "inspect"] == ["E2", "E4"]
+                failed_only = cadence_args | {"filter": cadence_args["filter"] | {"usb_status": "failed"}}
+                no_previous = request("tools/call", {"name": "query", "arguments": failed_only})
+                assert not no_previous["isError"], no_previous
+                assert no_previous["structuredContent"]["rows"][0]["metrics"]["observed"] == "0"
+                assert second_ns > first_ns + 3
+                overlap_filter = cadence_args["filter"] | {"from_ns": str(first_ns + 1), "to_ns": str(first_ns + 3)}
+                overlap_args = cadence_args | {
+                    "options": {"metric": "usb.completion.overlap.ns", "bucket_ns": "1"},
+                    "filter": overlap_filter, "metrics": ["observed", "sum", "p99"], "limit": 1,
+                    "sort": [{"field": "time", "order": "asc"}],
+                }
+                left = request("tools/call", {"name": "query", "arguments": overlap_args})
+                assert not left["isError"], left
+                right = request("tools/call", {"name": "query", "arguments": overlap_args | {
+                    "cursor": left["structuredContent"]["next_cursor"]}})
+                assert not right["isError"], right
+                for page, start in ((left, first_ns + 1), (right, first_ns + 2)):
+                    [piece] = page["structuredContent"]["rows"]
+                    assert (piece["from_ns"], piece["to_ns"]) == (str(start), str(start + 1)), piece
+                    assert piece["metrics"] == {"observed": "1", "sum": "1", "p99": "1"}, piece
+                    assert [piece["previous_completion_evidence"], piece["evidence"]] == ["E2", "E4"], piece
+                compared_overlap = request("tools/call", {"name": "compare", "arguments": usb_comparison | {
+                    "metric": "usb.completion.overlap.ns", "window": "independent", "percentile": "p99",
+                    "baseline_from_ns": str(first_ns + 1), "baseline_to_ns": str(first_ns + 2),
+                    "candidate_from_ns": str(first_ns + 1), "candidate_to_ns": str(first_ns + 3)}})
+                assert not compared_overlap["isError"], compared_overlap
+                [overlap] = compared_overlap["structuredContent"]["rows"]
+                assert overlap["baseline"]["value"] == "1" and overlap["candidate"]["value"] == "2", overlap
+                assert overlap["baseline"]["evidence"] == overlap["candidate"]["evidence"] == ["E2", "E4"], overlap
+                overlap_actions = [step["arguments"] for step in compared_overlap["structuredContent"]["followups"]
+                                   if step["tool"] == "query"]
+                assert len(overlap_actions) == 2
+                for action, width in zip(overlap_actions, ("1", "2"), strict=True):
+                    assert action["options"] == {"metric": "usb.completion.overlap.ns",
+                        "bucket_ns": width, "bucket_alignment": "selection"}
+                    detail = request("tools/call", {"name": "query", "arguments": action})
+                    assert not detail["isError"], detail
+                    [ranked] = detail["structuredContent"]["rows"]
+                    assert ranked["metrics"]["p99"] == width
+                    assert [ranked["previous_completion_evidence"], ranked["evidence"]] == ["E2", "E4"]
+                bounds = {"baseline_from_ns": str(first_ns), "baseline_to_ns": str(second_ns),
+                          "candidate_from_ns": str(second_ns), "candidate_to_ns": str(second_ns + 1)}
+                phased_args = usb_comparison | bounds | {"window": "independent",
+                                                        "histogram_bounds": histogram_bounds}
+                phased = request("tools/call", {"name": "compare", "arguments": phased_args})
+                assert not phased["isError"], phased
+                phased_info = phased["structuredContent"]
+                assert phased_info["histogram_bounds"] == histogram_bounds
+                [phased_row] = phased_info["rows"]
+                for side, start, end, ids in (("baseline", first_ns, second_ns, ["E1", "E2"]),
+                                              ("candidate", second_ns, second_ns + 1, ["E3", "E4"])):
+                    assert phased_info[side]["from_ns"] == str(start) and phased_info[side]["to_ns"] == str(end)
+                    assert phased_info[side]["duration_ns"] == str(end - start)
+                    assert phased_row[side]["evidence"] == ids and phased_row[side]["observed"] == "1"
+                    duration = durations[0 if side == "baseline" else 1]
+                    bin_index = sum(duration > int(bound) for bound in histogram_bounds)
+                    assert phased_row[side]["histogram_counts"] == [
+                        str(int(index == bin_index)) for index in range(len(histogram_bounds) + 1)
+                    ]
+                phased_cli = invoke(executable, "compare", usb_source, usb_source, "--window", "independent",
+                                    "--metric", "usb.transfer.ns", "--percentile", "p99", "--usb-provider", "ucx",
+                                    "--usb-transfer", "bulk_or_interrupt", "--baseline-from", str(first_ns),
+                                    "--baseline-to", str(second_ns), "--candidate-from", str(second_ns),
+                                    "--candidate-to", str(second_ns + 1), *histogram_options).stdout.decode()
+                assert normalize_compare(phased["content"][0]["text"]) == phased_cli
+                other_pipe = str(int(pipe) + 1)
+                usb_scope = {"baseline_usb_device": device, "candidate_usb_device": device,
+                             "baseline_usb_pipe": pipe, "candidate_usb_pipe": other_pipe}
+                scoped_comparison = usb_comparison | usb_scope
+                scoped_reply = request("tools/call", {"name": "compare", "arguments": scoped_comparison})
+                assert not scoped_reply["isError"], scoped_reply
+                scoped_info = scoped_reply["structuredContent"]
+                assert scoped_info["baseline"]["usb_device"] == device and scoped_info["baseline"]["usb_pipe"] == pipe
+                assert scoped_info["candidate"]["usb_device"] == device and scoped_info["candidate"]["usb_pipe"] == other_pipe
+                scoped_row, = scoped_info["rows"]
+                assert scoped_row["baseline"] == expected_side
+                assert scoped_row["candidate"]["value"] is None and scoped_row["candidate"]["records"] == "0"
+                [tail] = [step["arguments"] for step in scoped_info["followups"] if step["tool"] == "query"]
+                assert tail["view"] == "findings" and tail["options"] == {"rule": rule, "threshold": str(p99)}
+                assert tail["filter"] == usb_comparison["filter"] | {"usb_device": device, "usb_pipe": pipe,
+                    "from_ns": scoped_info["baseline"]["from_ns"], "to_ns": scoped_info["baseline"]["to_ns"]}
+                assert f"| {dispatch} | {completion} |" in tool("query", tail)
+                scope_flags = [flag for name, value in usb_scope.items()
+                               for flag in ("--" + name.replace("_", "-"), value)]
+                scoped_cli = invoke(executable, "compare", usb_source, usb_source,
+                                    "--metric", "usb.transfer.ns", "--percentile", "p99", "--usb-provider", "ucx",
+                                    "--usb-transfer", "bulk_or_interrupt", *scope_flags).stdout.decode()
+                assert normalize_compare(scoped_reply["content"][0]["text"]) == scoped_cli
+                missing_pipe = {key: value for key, value in scoped_comparison.items() if key != "candidate_usb_pipe"}
+                assert "INVALID_FILTER" in tool("compare", missing_pipe, error=True)
+                assert [step["arguments"]["id"] for step in compared_info["followups"]
+                        if step["tool"] == "inspect"] == [dispatch, completion]
+                failed = usb_comparison | {"filter": {"usb_status": "failed"}}
+                failed_result = request("tools/call", {"name": "compare", "arguments": failed})
+                assert not failed_result["isError"], failed_result
+                assert failed_result["structuredContent"]["rows"][0]["baseline"] == {
+                    "value": str(expected[1][0]), "records": "1", "observed": "1", "evidence": ["E3", "E4"],
+                }
+                unpaired_ns = int(usb_rows[2][0])
+                unpaired = usb_comparison | {"filter": {
+                    "from_ns": str(unpaired_ns), "to_ns": str(unpaired_ns + 1),
+                }}
+                unpaired_result = request("tools/call", {"name": "compare", "arguments": unpaired})
+                assert not unpaired_result["isError"], unpaired_result
+                assert unpaired_result["structuredContent"]["rows"][0]["baseline"] == {
+                    "value": None, "records": "1", "observed": "0", "evidence": [],
+                }
+                assert "INVALID_FILTER" in tool("compare", usb_comparison | {
+                    "baseline_process": "P1",
+                }, error=True)
+                grouped_latency = request("tools/call", {"name": "query", "arguments": {
+                    "capture": usb_handle, "view": "timeline", "group_by": ["pipe", "operation", "status"],
+                    "options": {"metric": "usb.transfer.ns", "bucket_ns": "1000000000000"},
+                    "metrics": latency_fields, "sort": [{"field": "p99", "order": "desc"}],
+                    "include_rows": True}})
+                assert not grouped_latency["isError"], grouped_latency
+                grouped_summary = grouped_latency["structuredContent"]
+                top = grouped_summary["rows"][0]
+                [scoped] = [step["arguments"] for step in grouped_summary["followups"]
+                             if step["arguments"].get("view") == "usb.io"]
+                assert scoped["filter"] == {
+                    "from_ns": top["from_ns"], "to_ns": top["to_ns"],
+                    "usb_provider": "ucx", "usb_device": device, "usb_pipe": pipe,
+                    "usb_transfer": "bulk_or_interrupt",
+                    "usb_status": "failed" if top["metrics"]["failures"] == "1" else "success",
+                }
+                assert f'Selected USB completions: {top["metrics"]["count"]}' in tool("query", scoped)
+                [scoped_finding] = [step["arguments"] for step in grouped_summary["followups"]
+                                    if step["arguments"].get("view") == "findings"]
+                assert scoped_finding["filter"] == scoped["filter"]
+                assert scoped_finding["options"] == {"rule": rule, "threshold": top["metrics"]["p99"]}
+                inclusive = request("tools/call", {"name": "query", "arguments": {
+                    "capture": usb_handle, "view": "timeline", "filter": scoped["filter"],
+                    "options": {"metric": "usb.transfer.ns", "bucket_ns": "1000000000000",
+                                "threshold": top["metrics"]["p99"]},
+                    "sort": [{"field": "at_or_above_threshold", "order": "desc"}],
+                    "metrics": ["above_threshold", "at_or_above_threshold"], "include_rows": True}})
+                assert not inclusive["isError"], inclusive
+                inclusive_info = inclusive["structuredContent"]
+                assert inclusive_info["rows"][0]["metrics"] == {
+                    "above_threshold": "0", "at_or_above_threshold": "1", "observed": top["metrics"]["observed"]}
+                [inclusive_finding] = [action["arguments"] for action in inclusive_info["followups"]
+                                       if action["arguments"].get("view") == "findings"]
+                assert inclusive_finding["filter"] == scoped["filter"]
+                assert inclusive_finding["options"] == scoped_finding["options"]
+                assert "Matched: 1" in tool("query", inclusive_finding)
+                scoped_result = request("tools/call", {"name": "query", "arguments": scoped_finding})
+                assert not scoped_result["isError"], scoped_result
+                assert f'Observations: {top["metrics"]["observed"]} |' in scoped_result["content"][0]["text"]
+                assert [step["arguments"]["id"] for step in scoped_result["structuredContent"]["followups"]
+                        if step["tool"] == "inspect"] == [dispatch, completion]
+                assert "Selected USB completions: 0" in tool("query", usb_args | {
+                    "filter": {"usb_provider": "usbport", "usb_device": device, "usb_pipe": pipe}})
                 usb_page = tool("query", usb_args)
                 verify_artifact(usb_page)
                 assert re.sub(r"^Artifact: .+\n", "", usb_page, flags=re.MULTILINE) == usb_cli
@@ -521,11 +909,22 @@ def main(executable, generator):
                     "query", ranked_args | {"cursor": cursor, "sort": "duration_desc"}, error=True)
                 assert "INVALID_CURSOR" in tool(
                     "query", ranked_args | {"cursor": cursor, "filter": {"usb_device": device}}, error=True)
+                assert "INVALID_CURSOR" in tool(
+                    "query", ranked_args | {"cursor": cursor, "filter": {
+                        "usb_device": device, "usb_pipe": pipe, "usb_provider": "ucx"}}, error=True)
                 group = tool("query", usb_args | {"group_by": "pipe", "filter": {
                     "usb_transfer": "bulk_or_interrupt", "usb_status": "failed",
                 }})
                 assert "Selected USB completions: 1" in group
                 assert "Percentiles use nearest rank" in group and "| E4 |" in group
+                compound = request("tools/call", {"name": "query", "arguments": usb_args | {
+                    "group_by": ["device", "pipe", "status"], "sort": "p99_desc", "limit": 1,
+                }})
+                assert not compound["isError"], compound
+                coverage = compound["structuredContent"]["group_coverage"]
+                assert coverage["selected_records"] == 4 and coverage["matched_groups"] >= 2
+                assert coverage["returned_groups"] == 1
+                assert "status=" in compound["content"][0]["text"], compound
                 status_page = tool("query", {"capture": usb_handle, "view": "events",
                                              "fields": ["fid_IRP_NtStatus"]})
                 assert re.search(r"^\| E4 \| .*\| partial \| 3221225473 \|$", status_page, re.MULTILINE), status_page

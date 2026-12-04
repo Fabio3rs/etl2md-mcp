@@ -175,12 +175,15 @@ LifetimeIndex::LifetimeIndex(std::vector<LifetimeRecord> records) {
             const auto &lifetime = catalog->items[index];
             if (!lifetime.end || lifetime.first < *lifetime.end) {
                 catalog->by_os_id.push_back(
-                    static_cast<std::uint32_t>(index + 1));
+                    {lifetime.os_id, static_cast<std::uint32_t>(index + 1)});
             }
         }
-        std::ranges::sort(catalog->by_os_id, {}, [&](const auto id) {
-            const auto &entry = catalog->items[id - 1];
-            return std::pair{entry.os_id, entry.first};
+        std::ranges::sort(catalog->by_os_id, [&](const Lookup &left, const Lookup &right) {
+            if (left.os_id != right.os_id) {
+                return left.os_id < right.os_id;
+            }
+            return catalog->items[left.instance - 1].first <
+                   catalog->items[right.instance - 1].first;
         });
     }
     std::ranges::sort(evidence_, {}, &Evidence::sequence);
@@ -201,17 +204,35 @@ std::uint32_t LifetimeIndex::at(EntityKind kind, std::uint32_t os_id,
         return 0;
     }
     const auto &catalog = kind == EntityKind::process ? processes_ : threads_;
-    const auto it = std::ranges::upper_bound(
-        catalog.by_os_id, std::pair{os_id, time}, {}, [&](auto id) {
-            const auto &item = catalog.items[id - 1];
-            return std::pair{item.os_id, item.first};
+    const auto it = std::upper_bound(
+        catalog.by_os_id.begin(), catalog.by_os_id.end(), os_id,
+        [&](std::uint32_t key, const Lookup &entry) {
+            return key < entry.os_id ||
+                   (key == entry.os_id && time < catalog.items[entry.instance - 1].first);
         });
     if (it == catalog.by_os_id.begin()) {
         return 0;
     }
-    const auto id = *std::prev(it);
-    const auto &item = catalog.items[id - 1];
-    return item.os_id == os_id && contains(item, time) ? id : 0;
+    const auto &entry = *std::prev(it);
+    return entry.os_id == os_id && contains(catalog.items[entry.instance - 1], time)
+               ? entry.instance : 0;
+}
+
+std::uint32_t LifetimeIndex::at(EntityKind kind, std::uint32_t os_id,
+                                EventTime time, LookupCache &cache) const {
+    if (time.ns == unknown_time || os_id == unknown_os_id) {
+        return 0;
+    }
+    auto &slots = kind == EntityKind::process ? cache.processes_ : cache.threads_;
+    // Mix the upper bits because Windows IDs are commonly multiples of four.
+    auto &instance = slots[(os_id ^ (os_id >> 4)) % slots.size()];
+    if (const auto *cached = by_id(kind, instance);
+        cached && cached->os_id == os_id && contains(*cached, time)) {
+        // A new lifetime closes the previous interval for the same OS ID.
+        return instance;
+    }
+    instance = at(kind, os_id, time);
+    return instance;
 }
 
 std::optional<EventContext>

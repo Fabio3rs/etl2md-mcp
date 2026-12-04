@@ -85,6 +85,14 @@ struct Request {
 
 } // namespace
 
+std::string_view usb_provider_name(UsbProvider provider) {
+    switch (provider) {
+    case UsbProvider::ucx: return "ucx";
+    case UsbProvider::usbport: return "usbport";
+    }
+    return {};
+}
+
 std::string_view usb_transfer_name(UsbTransfer kind) {
     switch (kind) {
     case UsbTransfer::control:
@@ -97,6 +105,29 @@ std::string_view usb_transfer_name(UsbTransfer kind) {
         return "isochronous";
     }
     return {};
+}
+
+std::vector<std::string> usb_evidence_fields(const UsbOperation &operation, bool completion) {
+    const bool legacy = operation.provider == UsbProvider::usbport;
+    const auto &keys = legacy ? usbport_key_fields : ucx_key_fields;
+    std::vector<std::string> fields(keys.begin(), keys.end());
+    const auto &layouts = legacy ? usbport_layouts : ucx_layouts;
+    const auto layout = std::ranges::find(layouts, operation.kind, &Layout::kind);
+    if (layout != layouts.end()) {
+        const std::string prefix(layout->urb);
+        fields.push_back(prefix + "fid_URB_TransferBufferLength");
+        if (completion) {
+            fields.push_back(prefix + "fid_URB_Hdr_Status");
+            if (operation.packets) {
+                fields.push_back(prefix + "fid_URB_NumberOfPackets");
+                fields.push_back(prefix + "fid_URB_ErrorCount");
+            }
+        }
+    }
+    if (completion && operation.nt_status) {
+        fields.emplace_back("fid_IRP_NtStatus");
+    }
+    return fields;
 }
 
 bool UsbIndex::is_candidate(const Event &event) {
@@ -226,6 +257,7 @@ UsbIndex::UsbIndex(const CaptureSnapshot &capture, std::stop_token stop) {
                 request.start.sequence < time.sequence) {
                 operation.started = request.start;
                 operation.requested_bytes = request.bytes;
+                has_timed_pair_ = true;
                 --unmatched_starts_;
             }
             pending.erase(it);

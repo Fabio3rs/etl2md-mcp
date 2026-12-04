@@ -41,16 +41,25 @@ jobs:
           & $env:CXX --version
           cmake --version
           $python = (Get-Command python.exe -ErrorAction Stop).Source
+          $llvmBin = Split-Path -LiteralPath $env:CXX
           cmake -S . -B build/actions -G Ninja "-DCMAKE_CXX_COMPILER=$env:CXX" `
             -DCMAKE_BUILD_TYPE=Release -DETL2MD_MINGW_STATIC_RUNTIME=ON -DBUILD_TESTING=ON `
+            "-DETL2MD_PERF_SYMBOL_TEST_LLVM_BIN=$llvmBin" `
+            "-DETL2MD_PDB_CLANG=$(Join-Path $llvmBin 'clang++.exe')" `
+            "-DETL2MD_PDB_LINKER=$(Join-Path $llvmBin 'lld-link.exe')" `
             "-DPython3_EXECUTABLE=$python"
           cmake --build build/actions --parallel
-          ctest --test-dir build/actions --output-on-failure
+          $ctest = (Get-Command ctest.exe -ErrorAction Stop).Source
+          cmake -E env "PATH=$env:SystemRoot\System32;$env:SystemRoot" $python `
+            .github/scripts/run-ctest.py $ctest build/actions `
+            core.query core.symbols integration.perf_data integration.perf_symbols `
+            integration.mcp_etl integration.mcp_cancel cli.help cli.version
           cpack --config build/actions/CPackConfig.cmake -C Release -B build/actions/dist
 
       - name: Verify the ZIP and run the extracted executable without the toolchain
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           $archives = @(Get-ChildItem build/actions/dist -File -Filter '*.zip')
           if ($archives.Count -ne 1) { throw "Expected one CPack ZIP" }
           $archive = $archives[0]
@@ -62,12 +71,28 @@ jobs:
           Expand-Archive -LiteralPath $archive.FullName -DestinationPath $destination
           $executables = @(Get-ChildItem $destination -File -Recurse -Filter 'etl2md.exe')
           if ($executables.Count -ne 1) { throw "Expected one etl2md.exe in the package" }
+          $llvmBin = Split-Path -LiteralPath $env:CXX
+          $objdump = Join-Path $llvmBin 'objdump.exe'
+          $imports = & $objdump -p $executables[0].FullName | Select-String 'DLL Name:'
+          if (-not $imports) { throw "Could not read the executable imports" }
+          if ($imports -match 'DLL Name:\s+(libstdc\+\+|libgcc_s|libwinpthread)') {
+            throw "The packaged executable imports a MinGW runtime DLL"
+          }
+          $python = (Get-Command python.exe -ErrorAction Stop).Source
+          $trace = Join-Path $env:RUNNER_TEMP 'etl2md-package-usb.etl'
           $env:Path = "$env:SystemRoot\System32;$env:SystemRoot"
+          $env:ETL2MD_LLVM_SYMBOLIZER = ''
+          & ./build/actions/etl2md_make_etl.exe $trace --usb
           $version = & $executables[0].FullName --version
           if ($LASTEXITCODE -ne 0 -or $version -notmatch '^etl2md \d+\.\d+\.\d+$') {
             throw "The packaged Windows executable could not report its version"
           }
           Write-Output $version
+          & $python tests/package_smoke.py $executables[0].FullName $trace
+          & $python tests/perf_data.py $executables[0].FullName
+          & $python tests/perf_symbols.py $executables[0].FullName `
+            (Join-Path $llvmBin 'clang++.exe') (Join-Path $llvmBin 'llvm-symbolizer.exe') `
+            (Join-Path $llvmBin 'llvm-objcopy.exe') (Join-Path $llvmBin 'llvm-nm.exe')
 
       - name: Attach Windows package to the run
         id: artifact
@@ -124,12 +149,12 @@ jobs:
               different+=("$file")
             fi
           done
-          if (( ${#missing[@]} == 0 )); then
+          if (( ${#missing[@]} == 0 && ${#different[@]} == 0 )); then
             echo "::notice::The release already has the Windows package and checksum."
           elif jq -e '.isImmutable' <<< "$release" > /dev/null; then
             echo "::warning::This release is immutable. The package is available in the run artifacts."
           elif (( ${#different[@]} != 0 )); then
-            echo "::error::An existing asset differs from this build. Uploading only the missing file could mismatch the ZIP and checksum."
+            echo "::error::An existing release asset differs from this build. Compare the ZIP and checksum in the run artifacts."
             exit 1
           else
             gh release upload --repo "$GITHUB_REPOSITORY" -- "$GITHUB_REF_NAME" "${missing[@]}"

@@ -1,3 +1,4 @@
+#include "../query/projection.hpp"
 #include "etl2md/compare.hpp"
 #include "etl2md/index.hpp"
 #include "etl2md/version.hpp"
@@ -22,16 +23,34 @@
 namespace {
 using namespace etl2md;
 
+Result<std::vector<std::uint64_t>> parse_histogram_bounds(std::string_view remaining) {
+    std::vector<std::uint64_t> bounds;
+    while (bounds.size() < max_histogram_bounds) {
+        const auto comma = remaining.find(',');
+        const auto bound = decimal<std::uint64_t>(remaining.substr(0, comma));
+        if (!bound) {
+            return std::unexpected(bound.error());
+        }
+        bounds.push_back(*bound);
+        if (comma == std::string_view::npos) {
+            return bounds;
+        }
+        remaining.remove_prefix(comma + 1);
+    }
+    return std::unexpected("INVALID_ARGUMENT: histogram accepts up to eight bounds");
+}
+
 Result<void> query_command(std::string_view command,
                            std::span<const std::string> args) {
     if (args.empty() || args.size() % 2 == 0) {
         return std::unexpected(
-            "INVALID_ARGUMENT: supply an ETL path and option/value pairs");
+            "INVALID_ARGUMENT: supply a capture path and option/value pairs");
     }
     const auto input = utf8_path(args.front());
     const bool exporting = command == "export";
     bool headers_only = false;
     const bool inspecting = command == "inspect";
+    bool request_stack = false;
     std::string_view inspection;
     std::filesystem::path output;
     std::filesystem::path symbol_root;
@@ -56,6 +75,11 @@ Result<void> query_command(std::string_view command,
             query.view = *view;
         } else if (option == "--out") {
             output = utf8_path(value);
+        } else if (inspecting && option == "--request-stack") {
+            if (value != "true" && value != "false") {
+                return std::unexpected("INVALID_ARGUMENT: --request-stack accepts true or false");
+            }
+            request_stack = value == "true";
         } else if (exporting && option == "--headers-only") {
             if (value != "true" && value != "false") {
                 return std::unexpected(
@@ -82,17 +106,63 @@ Result<void> query_command(std::string_view command,
         } else if (option == "--cursor") {
             query.cursor = value;
         } else if (option == "--sort") {
-            const auto sort = parse_query_sort(value);
-            if (!sort) {
-                return std::unexpected(sort.error());
+            if (value.contains(':')) {
+                auto keys = parse_group_sort(value);
+                if (!keys) {
+                    return std::unexpected(keys.error());
+                }
+                query.sort_keys = std::move(*keys);
+                query.sort = QuerySort::native;
+            } else {
+                const auto sort = parse_query_sort(value);
+                if (!sort) {
+                    return std::unexpected(sort.error());
+                }
+                query.sort = *sort;
+                query.sort_keys.clear();
             }
-            query.sort = *sort;
         } else if (option == "--group-by") {
-            const auto group = parse_io_group(value);
+            auto group = parse_group_by(value);
             if (!group) {
                 return std::unexpected(group.error());
             }
-            query.group_by = *group;
+            query.group_by = std::move(*group);
+        } else if (option == "--distinct-by") {
+            if (command != "query") {
+                return std::unexpected("INVALID_ARGUMENT: --distinct-by requires query");
+            }
+            auto field = parse_group_field(value);
+            if (!field) {
+                return std::unexpected(field.error());
+            }
+            query.distinct_by = std::move(*field);
+        } else if (option == "--metrics") {
+            if (command != "query") {
+                return std::unexpected("INVALID_ARGUMENT: --metrics requires query");
+            }
+            auto metrics = parse_query_measures(value);
+            if (!metrics) {
+                return std::unexpected(metrics.error());
+            }
+            query.metrics = std::move(*metrics);
+        } else if (option == "--duration-stats") {
+            if (value != "true" && value != "false") {
+                return std::unexpected("INVALID_ARGUMENT: --duration-stats accepts true or false");
+            }
+            query.duration_stats = value == "true";
+        } else if (option == "--coverage-by") {
+            const auto measure = parse_coverage_measure(value);
+            if (!measure) {
+                return std::unexpected(measure.error());
+            }
+            query.coverage.by = *measure;
+        } else if (option == "--min-percent" || option == "--target-coverage") {
+            const auto percent = parse_coverage_percent(value);
+            if (!percent) {
+                return std::unexpected(percent.error());
+            }
+            (option == "--min-percent" ? query.coverage.min_percent_bps
+                                       : query.coverage.target_bps) = *percent;
         } else if (option == "--from" || option == "--to" ||
                    option == "--bucket") {
             const auto time = duration_ns(value);
@@ -111,6 +181,21 @@ Result<void> query_command(std::string_view command,
                 return std::unexpected(time.error());
             }
             query.bucket_ns = *time;
+        } else if (option == "--bucket-alignment") {
+            const auto alignment = parse_timeline_alignment(value);
+            if (!alignment) {
+                return std::unexpected(alignment.error());
+            }
+            query.bucket_alignment = *alignment;
+        } else if (option == "--histogram-bounds") {
+            if (command != "query") {
+                return std::unexpected("INVALID_ARGUMENT: --histogram-bounds requires query");
+            }
+            auto bounds = parse_histogram_bounds(value);
+            if (!bounds) {
+                return std::unexpected(bounds.error());
+            }
+            query.histogram_bounds = std::move(*bounds);
         } else if (option == "--metric") {
             const auto metric = parse_timeline_metric(value);
             if (!metric) {
@@ -181,15 +266,21 @@ Result<void> query_command(std::string_view command,
     if (!capture) {
         return std::unexpected(std::move(capture.error()));
     }
-    if (command == "describe" && query.view != View::overview) {
-        const auto description = describe_query_view(*capture, query.view);
-        if (!output.empty()) {
-            return write_markdown(output, description);
-        }
-        std::cout << description;
-        return {};
+    const bool describe_rule = command == "describe" && query.rule.has_value();
+    if (describe_rule && (query.view != View::findings || query.metric)) {
+        return std::unexpected("INVALID_ARGUMENT: describe --rule requires --view findings and no timeline metric");
     }
-    if (local_symbols.value_or(!symbol_root.empty())) {
+    const bool describe_hotspot = command == "describe" && query.view == View::cpu_hotspots &&
+                                  query.filter.perf_event && !query.metric;
+    if (command == "describe" && query.filter.perf_event && !query.metric && !describe_hotspot && !describe_rule) {
+        return std::unexpected("INVALID_ARGUMENT: describe --perf-event requires a timeline metric, finding rule or --view cpu.hotspots");
+    }
+    const bool describe_subview = command == "describe" && (query.view != View::overview || query.metric);
+    const bool describe_symbol_rules = command == "describe" &&
+        (query.view == View::diagnose || (query.view == View::findings &&
+         (!query.rule || query.rule == FindingRule::cpu_function_share)));
+    if ((!describe_subview || describe_hotspot || describe_symbol_rules) &&
+        local_symbols.value_or(!symbol_root.empty())) {
         if (symbol_root.empty()) {
             return std::unexpected(
                 "INVALID_ARGUMENT: local symbols require --symbol-root");
@@ -198,6 +289,33 @@ Result<void> query_command(std::string_view command,
             !loaded) {
             return std::unexpected(loaded.error());
         }
+    }
+    if (command == "describe" && (query.metric || describe_hotspot || describe_rule)) {
+        if (query.metric && query.view != View::timeline) {
+            return std::unexpected("INVALID_ARGUMENT: describe --metric requires --view timeline");
+        }
+        const auto starter = describe_rule
+            ? finding_starter(*capture, *query.rule, query.filter.perf_event, query.filter.pid)
+            : describe_hotspot
+            ? perf_hotspot_starter(*capture, *query.filter.perf_event)
+            : timeline_starter(*capture, *query.metric, query.filter.perf_event, query.filter.pid);
+        if (!starter) {
+            return std::unexpected(starter.error());
+        }
+        const auto description = describe_query_starter(*capture, *starter);
+        if (!output.empty()) {
+            return write_markdown(output, description);
+        }
+        std::cout << description;
+        return {};
+    }
+    if (command == "describe" && query.view != View::overview) {
+        const auto description = describe_query_view(*capture, query.view);
+        if (!output.empty()) {
+            return write_markdown(output, description);
+        }
+        std::cout << description;
+        return {};
     }
     if (exporting) {
         const auto bundle =
@@ -244,7 +362,17 @@ Result<void> query_command(std::string_view command,
             return {};
         }
     }
-    auto page = query_markdown(*capture, query);
+    auto page = [&]() -> Result<MarkdownPage> {
+        if (!request_stack) {
+            return query_markdown(*capture, query);
+        }
+        const auto root = local_symbols.value_or(!symbol_root.empty()) ? symbol_root : std::filesystem::path{};
+        auto stack = inspect_request_stack(*capture, input, query, {}, {}, root);
+        if (!stack) {
+            return std::unexpected(std::move(stack.error()));
+        }
+        return MarkdownPage{.text = std::move(stack->text), .returned = stack->returned, .next_cursor = {}};
+    }();
     if (!page) {
         return std::unexpected(std::move(page.error()));
     }
@@ -290,6 +418,34 @@ Result<void> compare_command(std::span<const std::string> args) {
                 return std::unexpected(view.error());
             }
             spec.view = *view;
+        } else if (option == "--metric") {
+            const auto metric = parse_timeline_metric(value);
+            if (!metric) {
+                return std::unexpected(metric.error());
+            }
+            spec.metric = *metric;
+        } else if (option == "--percentile") {
+            const auto percentile = parse_compare_percentile(value);
+            if (!percentile) {
+                return std::unexpected(percentile.error());
+            }
+            spec.percentile = *percentile;
+        } else if (option == "--histogram-bounds") {
+            auto bounds = parse_histogram_bounds(value);
+            if (!bounds) {
+                return std::unexpected(bounds.error());
+            }
+            spec.histogram_bounds = std::move(*bounds);
+        } else if (option == "--window") {
+            if (value != "common" && value != "independent") {
+                return std::unexpected("INVALID_ARGUMENT: --window accepts common or independent");
+            }
+            spec.window = value == "common" ? CompareWindow::common : CompareWindow::independent;
+        } else if (option == "--weight") {
+            if (value != "samples" && value != "period") {
+                return std::unexpected("INVALID_ARGUMENT: --weight accepts samples or period");
+            }
+            spec.weight_by_period = value == "period";
         } else if (option == "--match") {
             if (value != "build-rva" && value != "symbol") {
                 return std::unexpected(
@@ -336,6 +492,17 @@ Result<void> compare_command(std::span<const std::string> args) {
             }
             (option == "--from" ? spec.filter.from_ns : spec.filter.to_ns) =
                 *time;
+        } else if (option == "--baseline-from" || option == "--baseline-to" ||
+                   option == "--candidate-from" || option == "--candidate-to") {
+            const auto time = duration_ns(value);
+            if (!time) {
+                return std::unexpected(time.error());
+            }
+            const bool baseline = option.starts_with("--baseline");
+            auto &destination = option.ends_with("-from")
+                ? (baseline ? spec.baseline_from_ns : spec.candidate_from_ns)
+                : (baseline ? spec.baseline_to_ns : spec.candidate_to_ns);
+            destination = *time;
         } else if (option == "--field" || option == "--search-field") {
             if (option == "--field") {
                 return std::unexpected("INVALID_ARGUMENT: compare accepts "
@@ -348,6 +515,65 @@ Result<void> compare_command(std::span<const std::string> args) {
                 return std::unexpected(clause.error());
             }
             spec.filter.where.push_back(std::move(*clause));
+        } else if (option == "--baseline-path-exact" || option == "--candidate-path-exact") {
+            (option == "--baseline-path-exact" ? spec.baseline_path_exact : spec.candidate_path_exact) = value;
+        } else if (option == "--baseline-fd" || option == "--candidate-fd") {
+            const auto descriptor = decimal<std::uint32_t>(value);
+            if (!descriptor) {
+                return std::unexpected(descriptor.error());
+            }
+            (option == "--baseline-fd" ? spec.baseline_fd : spec.candidate_fd) = *descriptor;
+        } else if (option == "--baseline-pid" || option == "--candidate-pid") {
+            const auto number = decimal<std::uint32_t>(value);
+            if (!number) {
+                return std::unexpected(number.error());
+            }
+            (option == "--baseline-pid" ? spec.baseline_pid : spec.candidate_pid) = *number;
+        } else if (option == "--baseline-tid" || option == "--candidate-tid" ||
+                   option == "--baseline-header-pid" || option == "--candidate-header-pid") {
+            const auto number = decimal<std::uint32_t>(value);
+            if (!number) {
+                return std::unexpected(number.error());
+            }
+            const bool baseline = option.starts_with("--baseline");
+            auto &destination = option.ends_with("-tid")
+                ? (baseline ? spec.baseline_tid : spec.candidate_tid)
+                : (baseline ? spec.baseline_header_pid : spec.candidate_header_pid);
+            destination = *number;
+        } else if (option == "--baseline-swap-chain" || option == "--candidate-swap-chain") {
+            const auto number = decimal<std::uint64_t>(value);
+            if (!number) {
+                return std::unexpected(number.error());
+            }
+            (option == "--baseline-swap-chain" ? spec.baseline_swap_chain : spec.candidate_swap_chain) = *number;
+        } else if (option == "--baseline-gpu-context" || option == "--candidate-gpu-context") {
+            const auto number = decimal<std::uint64_t>(value);
+            if (!number) {
+                return std::unexpected(number.error());
+            }
+            (option == "--baseline-gpu-context" ? spec.baseline_gpu_context : spec.candidate_gpu_context) = *number;
+        } else if (option == "--baseline-usb-device" || option == "--candidate-usb-device" ||
+                   option == "--baseline-usb-pipe" || option == "--candidate-usb-pipe") {
+            const auto number = decimal<std::uint64_t>(value);
+            if (!number) {
+                return std::unexpected(number.error());
+            }
+            const bool baseline = option.starts_with("--baseline");
+            auto &destination = option.ends_with("device")
+                ? (baseline ? spec.baseline_usb_device : spec.candidate_usb_device)
+                : (baseline ? spec.baseline_usb_pipe : spec.candidate_usb_pipe);
+            destination = *number;
+        } else if (option == "--baseline-mm-id" || option == "--candidate-mm-id" ||
+                   option == "--baseline-perf-event" || option == "--candidate-perf-event") {
+            const auto number = decimal<std::uint32_t>(value);
+            if (!number) {
+                return std::unexpected(number.error());
+            }
+            const bool baseline = option.starts_with("--baseline");
+            auto &destination = option.ends_with("mm-id")
+                ? (baseline ? spec.baseline_mm_id : spec.candidate_mm_id)
+                : (baseline ? spec.baseline_perf_event : spec.candidate_perf_event);
+            destination = *number;
         } else if (option == "--baseline-process" ||
                    option == "--candidate-process" ||
                    option == "--baseline-thread" ||
@@ -441,14 +667,14 @@ int cli(std::span<const std::string> args) {
                          (args.front() == "--help" || args.front() == "-h"))) {
         std::cout
             << "Usage: etl2md [--help | --version]\n"
-               "       etl2md index FILE.etl --out NEW_FILE.etli [--storage "
+               "       etl2md index RAW_CAPTURE --out NEW_FILE.etli [--storage "
                "memory|disk]\n"
-               "       etl2md describe FILE.etl|FILE.etli [--view VIEW] "
+               "       etl2md describe CAPTURE [--view VIEW] [--metric TIMELINE_METRIC | --rule RULE] [--perf-event ID] "
                "[--storage memory|disk]\n"
-               "       etl2md query FILE.etl|FILE.etli [--view "
+               "       etl2md query CAPTURE [--view "
                "overview|providers|processes|threads|modules|events|cpu."
                "hotspots|cpu.functions|cpu.calltree|scheduler.running|"
-               "scheduler.ready|disk.io|file.io|usb.io|timeline|findings|stack]"
+               "scheduler.ready|disk.io|file.io|usb.io|timeline|findings|diagnose|stack]"
                "\n"
                "         [--from TIME --to TIME] [--bucket TIME] [--metric "
                "METRIC]\n"
@@ -462,30 +688,59 @@ int cli(std::span<const std::string> args) {
                "[--stack S3] [--module M4]\n"
                "         [--max-depth N] (call tree)\n"
                "         [--symbols none|local] [--symbol-root DIR] [--symbol "
-               "NAME]\n"
+               "NAME] [--function-rva N] (exact function with --module)\n"
                "         [--text TEXT] [--search-field NAME] [--field NAME] "
                "[--where FIELD:OP:JSON]\n"
                "         [--limit N] [--max-bytes N] [--cursor CURSOR] [--out "
                "FILE.md]\n"
-               "         [--index FILE.etli] (verify against input ETL)\n"
-               "         [--sort time_asc|duration_desc|bytes_desc] "
-               "[--group-by device|pipe|path|thread]\n"
-               "         [--usb-device N] [--usb-pipe N] [--usb-transfer KIND] "
-               "[--usb-status success|failed] [--path TEXT] [--operation "
-               "read|write]\n"
+               "         [--index FILE.etli] (verify against original capture)\n"
+               "         [--sort SORT] [--group-by FIELD[,FIELD...]] "
+               "[--distinct-by FIELD] "
+               "(see describe for supported dimensions)\n"
+               "         [--sort FIELD:asc,FIELD:desc] (groups or timeline)\n"
+               "         [--metrics NAME[,NAME...]] (groups or timeline)\n"
+               "         [--bucket-alignment capture|selection] (timeline)\n"
+               "         [--histogram-bounds N[,N...]] (timeline; inclusive upper bounds in metric units)\n"
+               "         [--duration-stats true] (grouped I/O with durations)\n"
+               "         [--coverage-by records|bytes|period] [--min-percent P]"
+               " [--target-coverage P] (grouped queries)\n"
+               "         [--perf-event N] (event ID from describe for Linux perf)\n"
+               "         [--usb-device N] [--usb-pipe N] [--usb-provider NAME] [--usb-transfer KIND] "
+               "[--usb-status success|failed] [--path TEXT] [--fd N] [--operation "
+               "read|write|sync]\n"
+               "         [--path-exact PATH] (ETW files)\n"
+               "         [--disk-device N] [--disk-operation read|write|flush]\n"
+               "         [--file-status success|failed|unknown] [--disk-status success|failed|unknown]\n"
                "         [--storage memory|disk]\n"
-               "       etl2md report FILE.etl [--out DIRECTORY|FILE.md]\n"
+               "       etl2md report CAPTURE [--out DIRECTORY|FILE.md]\n"
                "       etl2md compare BASELINE CANDIDATE [--view "
                "overview|cpu.hotspots]\n"
+               "         [--metric METRIC] [--percentile FIELD] [--window common|independent]\n"
+               "         [--histogram-bounds N[,N...]] (I/O bytes or metric with percentile)\n"
+               "         [--baseline-from TIME --baseline-to TIME] [--candidate-from TIME --candidate-to TIME]\n"
+               "         [--baseline-tid N --candidate-tid N] (scheduler metrics)\n"
+               "         [--baseline-pid N --candidate-pid N] (Windows memory)\n"
+               "         [--baseline-usb-device N --candidate-usb-device N]\n"
+               "         [--baseline-usb-pipe N --candidate-usb-pipe N] (USB latency, with both devices)\n"
+               "         [--baseline-swap-chain N --candidate-swap-chain N] (DXGI Present intervals)\n"
+               "         [--baseline-header-pid N --candidate-header-pid N] (futex waits, DXGI or DXGK DMA)\n"
+               "         [--baseline-gpu-context N --candidate-gpu-context N] (DXGK render submission contexts)\n"
+               "         [--baseline-path-exact PATH | --baseline-fd N] [--candidate-path-exact PATH | --candidate-fd N]\n"
+               "         [--file-status success|failed|unknown | --disk-status success|failed|unknown]\n"
+               "         [--baseline-mm-id N --candidate-mm-id N] (RSS, with both process selectors)\n"
+               "         [--baseline-perf-event N --candidate-perf-event N] (RSS or stat counter selection)\n"
+               "         [--cpu N] (common CPU for perf stat counter comparison)\n"
                "         [--from TIME --to TIME] [--baseline-work N "
                "--candidate-work N]\n"
                "         [--match build-rva|symbol] [--symbol-root DIR]\n"
-               "       etl2md inspect FILE.etl --id E42|P12|T9|M4|S3 [--field "
-               "NAME]\n"
-               "       etl2md export FILE.etl --out NEW_DIR [event filters] "
+               "         [--weight samples|period (perf cpu.hotspots)]\n"
+               "       etl2md inspect CAPTURE --id E42|P12|T9|M4|S3 [--field "
+               "NAME] [--request-stack true]\n"
+               "       etl2md export CAPTURE --out NEW_DIR [event filters] "
                "[--max-bytes N] [--headers-only true]\n"
                "       etl2md mcp --stdio --input-root DIR --output-root DIR "
-               "[--symbol-root DIR]\n";
+               "[--symbol-root DIR]\n"
+               "CAPTURE is an ETL, ETLI, or finalized Linux perf.data file.\n";
         return 0;
     }
     if (args.size() == 1 && args.front() == "--version") {
@@ -503,7 +758,7 @@ int cli(std::span<const std::string> args) {
         const auto backing =
             mode == "disk" ? EventBacking::disk : EventBacking::memory;
         if (const auto result =
-                index_etl(utf8_path(args[1]), destination, {}, backing);
+                index_capture(utf8_path(args[1]), destination, {}, backing);
             !result) {
             std::cerr << "etl2md: " << result.error() << '\n';
             return 1;

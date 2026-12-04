@@ -6,7 +6,8 @@ find_package(Threads REQUIRED)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 option(ETL2MD_BUILD_BENCHMARKS "Build etl2md benchmarks" OFF)
-option(ETL2MD_MINGW_STATIC_RUNTIME "Link the MinGW runtime into etl2md.exe" OFF)
+option(ETL2MD_BUILD_GUI "Build the Qt Quick capture explorer" OFF)
+option(ETL2MD_MINGW_STATIC_RUNTIME "Link the MinGW runtime into etl2md and its test executables" OFF)
 option(ETL2MD_RELEASE_IPO "Enable interprocedural optimization for etl2md in Release" OFF)
 set(ETL2MD_CPU_TEST_TRACE "" CACHE FILEPATH "Optional classic CPU-sample ETL to compare with xperf")
 set(ETL2MD_SCHEDULER_TEST_TRACE "" CACHE FILEPATH
@@ -15,8 +16,18 @@ set(ETL2MD_DISK_TEST_TRACE "" CACHE FILEPATH
     "Optional classic DiskIo ETL with init and completion records to compare with xperf")
 set(ETL2MD_FILE_TEST_TRACE "" CACHE FILEPATH
     "Optional Explorer jumplist ETL for comparing file requests with xperf")
+set(ETL2MD_HANTEK_ROTATION_TEST_TRACE "" CACHE FILEPATH
+    "Optional merged Hantek recording ETL for comparing USB during rotation with xperf")
 set(ETL2MD_CORECLR_TEST_SYMBOLS "" CACHE PATH
     "Optional directory with the CoreCLR 6.0.2 PE and PDB for the PerfView CPU test trace")
+set(ETL2MD_PERF_SYMBOL_TEST_LLVM_BIN "" CACHE PATH
+    "Optional LLVM bin directory for the offline AArch64 ELF integration test")
+set(ETL2MD_PERF_TEST_EXECUTABLE "" CACHE FILEPATH
+    "Optional Linux perf executable used by live capture integration tests")
+set(ETL2MD_PORTABLE_USB_TEST_INDEX "" CACHE FILEPATH
+    "Optional Windows USB fixture ETLI for offline replay")
+set(ETL2MD_PORTABLE_PERF_TEST_CORPUS "" CACHE PATH
+    "Optional perf.data corpus with reference ETLIs from another host")
 
 if(ETL2MD_RELEASE_IPO)
     if(POLICY CMP0138)
@@ -34,19 +45,31 @@ add_library(etl2md_core STATIC
     src/analysis/cpu.cpp
     src/analysis/lifetime.cpp
     src/analysis/module.cpp
+    src/analysis/present.cpp
+    src/analysis/gpu.cpp
     src/analysis/scheduler.cpp
     src/analysis/disk.cpp
     src/analysis/file_io.cpp
     src/analysis/usb.cpp
     src/analysis/stack.cpp
+    src/backends/perf/read.cpp
+    src/backends/perf/elf.cpp
+    src/backends/perf/symbolizer_process.cpp
+    src/backends/perf/symbols.cpp
+    src/backends/perf/trace_format.cpp
     src/core/capture.cpp
+    src/core/index.cpp
     src/core/open_capture.cpp
     src/core/record_store.cpp
     src/core/version.cpp
     src/format/compare.cpp
     src/format/markdown.cpp
+    src/query/capabilities.cpp
     src/query/calltree.cpp
+    src/query/grouping.cpp
+    src/query/offcpu.cpp
     src/query/properties.cpp
+    src/query/projection.cpp
     src/query/query.cpp
     src/query/timeline.cpp
     src/query/findings.cpp
@@ -54,13 +77,16 @@ add_library(etl2md_core STATIC
 )
 if(WIN32)
     target_sources(etl2md_core PRIVATE src/backends/etw/read.cpp src/backends/etw/tdh_decode.cpp
-        src/backends/etw/symbols.cpp src/backends/etw/index.cpp)
+        src/backends/etw/symbols.cpp)
     target_link_libraries(etl2md_core PRIVATE advapi32 tdh dbghelp bcrypt)
 else()
+    find_package(OpenSSL REQUIRED COMPONENTS Crypto)
     target_sources(etl2md_core PRIVATE src/backends/unsupported.cpp)
+    target_link_libraries(etl2md_core PRIVATE OpenSSL::Crypto)
 endif()
 target_compile_features(etl2md_core PUBLIC cxx_std_23)
 target_include_directories(etl2md_core PUBLIC include)
+target_include_directories(etl2md_core SYSTEM PRIVATE third_party)
 target_compile_definitions(etl2md_core PRIVATE ETL2MD_VERSION="${PROJECT_VERSION}")
 target_link_libraries(etl2md_core PUBLIC Threads::Threads)
 
@@ -76,11 +102,8 @@ if(MINGW)
     target_link_options(etl2md PRIVATE -municode)
 endif()
 
-if(ETL2MD_MINGW_STATIC_RUNTIME)
-    if(NOT MINGW)
-        message(FATAL_ERROR "ETL2MD_MINGW_STATIC_RUNTIME requires a MinGW-w64 toolchain")
-    endif()
-    target_link_options(etl2md PRIVATE -static)
+if(ETL2MD_MINGW_STATIC_RUNTIME AND NOT MINGW)
+    message(FATAL_ERROR "ETL2MD_MINGW_STATIC_RUNTIME requires a MinGW-w64 toolchain")
 endif()
 
 foreach(target IN ITEMS etl2md_core etl2md)
@@ -92,8 +115,12 @@ foreach(target IN ITEMS etl2md_core etl2md)
 endforeach()
 
 install(TARGETS etl2md RUNTIME DESTINATION bin)
-install(FILES docs/agent-guide.md DESTINATION docs)
+install(FILES docs/agent-guide.md docs/capture-windows.md docs/perf-backend.md DESTINATION docs)
 install(FILES third_party/nlohmann/LICENSE.MIT DESTINATION licenses RENAME nlohmann-json.MIT.txt)
+
+if(ETL2MD_BUILD_GUI)
+    add_subdirectory(src/gui)
+endif()
 
 if(ETL2MD_MINGW_STATIC_RUNTIME)
     install(DIRECTORY third_party/mingw-w64/ DESTINATION licenses)
@@ -108,7 +135,12 @@ if(ETL2MD_BUILD_BENCHMARKS)
     target_compile_features(etl2md_token_estimate_bench PRIVATE cxx_std_23)
     add_executable(etl2md_time_range_bench benchmarks/time_range.cpp)
     target_link_libraries(etl2md_time_range_bench PRIVATE etl2md_core)
+    add_executable(etl2md_index_bench benchmarks/index.cpp)
+    target_link_libraries(etl2md_index_bench PRIVATE etl2md_core)
+    add_executable(etl2md_query_layers_bench benchmarks/query_layers.cpp)
+    target_link_libraries(etl2md_query_layers_bench PRIVATE etl2md_core)
     if(WIN32)
+        target_link_libraries(etl2md_query_layers_bench PRIVATE psapi)
         add_executable(etl2md_read_count_bench benchmarks/read_count.cpp)
         target_compile_features(etl2md_read_count_bench PRIVATE cxx_std_23)
         target_link_libraries(etl2md_read_count_bench PRIVATE advapi32)
@@ -123,14 +155,10 @@ if(ETL2MD_BUILD_BENCHMARKS)
         target_link_libraries(etl2md_module_lookup_bench PRIVATE etl2md_core)
         add_executable(etl2md_schema_cache_bench benchmarks/schema_cache.cpp)
         target_link_libraries(etl2md_schema_cache_bench PRIVATE etl2md_core)
-        add_executable(etl2md_index_bench benchmarks/index.cpp)
-        target_link_libraries(etl2md_index_bench PRIVATE etl2md_core)
         add_executable(etl2md_event_storage_bench benchmarks/event_storage.cpp)
         target_link_libraries(etl2md_event_storage_bench PRIVATE etl2md_core psapi)
         add_executable(etl2md_event_pages_bench benchmarks/event_pages.cpp)
         target_link_libraries(etl2md_event_pages_bench PRIVATE etl2md_core)
-        add_executable(etl2md_query_layers_bench benchmarks/query_layers.cpp)
-        target_link_libraries(etl2md_query_layers_bench PRIVATE etl2md_core)
     endif()
 endif()
 
@@ -139,6 +167,51 @@ if(BUILD_TESTING)
     add_executable(etl2md_query_test tests/query.cpp)
     target_link_libraries(etl2md_query_test PRIVATE etl2md_core)
     add_test(NAME core.query COMMAND etl2md_query_test)
+    find_package(Python3 3.9 QUIET COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME integration.perf_data
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/perf_data.py"
+                    "$<TARGET_FILE:etl2md>")
+        set_tests_properties(integration.perf_data PROPERTIES TIMEOUT 45)
+        if(ETL2MD_PORTABLE_USB_TEST_INDEX)
+            add_test(NAME integration.portable_usb_index
+                COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/package_smoke.py"
+                        "$<TARGET_FILE:etl2md>" "${ETL2MD_PORTABLE_USB_TEST_INDEX}" --etli)
+            set_tests_properties(integration.portable_usb_index PROPERTIES TIMEOUT 45)
+        endif()
+        if(ETL2MD_PORTABLE_PERF_TEST_CORPUS)
+            add_test(NAME integration.portable_perf_index
+                COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/perf_index_portability.py"
+                        "$<TARGET_FILE:etl2md>" "${ETL2MD_PORTABLE_PERF_TEST_CORPUS}")
+            set_tests_properties(integration.portable_perf_index PROPERTIES TIMEOUT 180)
+        endif()
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND ETL2MD_PERF_TEST_EXECUTABLE)
+            add_executable(etl2md_perf_workload tests/perf_workload.cpp)
+            target_link_libraries(etl2md_perf_workload PRIVATE Threads::Threads)
+            target_compile_features(etl2md_perf_workload PRIVATE cxx_std_23)
+            target_compile_options(etl2md_perf_workload PRIVATE -O2 -g -fno-omit-frame-pointer)
+            foreach(scenario IN ITEMS cpu scheduler file_io disk_io memory)
+                add_test(NAME integration.perf_live_${scenario}
+                    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/perf_live.py"
+                            "${scenario}" "${ETL2MD_PERF_TEST_EXECUTABLE}"
+                            "$<TARGET_FILE:etl2md>" "$<TARGET_FILE:etl2md_perf_workload>")
+                set_tests_properties(integration.perf_live_${scenario} PROPERTIES
+                    SKIP_RETURN_CODE 77 TIMEOUT 60 RUN_SERIAL TRUE)
+            endforeach()
+        endif()
+        if(ETL2MD_PERF_SYMBOL_TEST_LLVM_BIN)
+            foreach(tool IN ITEMS clang++ ld.lld llvm-symbolizer llvm-objcopy llvm-nm)
+                string(MAKE_C_IDENTIFIER "perf_symbol_${tool}" tool_var)
+                find_program(${tool_var} NAMES ${tool}
+                    PATHS "${ETL2MD_PERF_SYMBOL_TEST_LLVM_BIN}" NO_DEFAULT_PATH REQUIRED)
+            endforeach()
+            add_test(NAME integration.perf_symbols
+                COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/perf_symbols.py"
+                        "$<TARGET_FILE:etl2md>" "${perf_symbol_clang__}" "${perf_symbol_llvm_symbolizer}"
+                        "${perf_symbol_llvm_objcopy}" "${perf_symbol_llvm_nm}")
+            set_tests_properties(integration.perf_symbols PROPERTIES TIMEOUT 60)
+        endif()
+    endif()
     if(WIN32)
         find_program(ETL2MD_PDB_CLANG clang++)
         find_program(ETL2MD_PDB_LINKER lld-link)
@@ -181,7 +254,6 @@ if(BUILD_TESTING)
         if(MINGW)
             target_link_options(etl2md_make_etl PRIVATE -municode)
         endif()
-        find_package(Python3 3.9 QUIET COMPONENTS Interpreter)
         if(Python3_Interpreter_FOUND)
             add_test(NAME integration.mcp_etl
                 COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/mcp_etl.py"
@@ -193,8 +265,16 @@ if(BUILD_TESTING)
                         "$<TARGET_FILE:etl2md>" "$<TARGET_FILE:etl2md_make_etl>"
             )
             set_tests_properties(integration.mcp_cancel PROPERTIES TIMEOUT 120)
-            if(ETL2MD_CPU_TEST_TRACE OR ETL2MD_SCHEDULER_TEST_TRACE OR ETL2MD_DISK_TEST_TRACE OR ETL2MD_FILE_TEST_TRACE)
+            if(ETL2MD_CPU_TEST_TRACE OR ETL2MD_SCHEDULER_TEST_TRACE OR ETL2MD_DISK_TEST_TRACE
+                OR ETL2MD_FILE_TEST_TRACE OR ETL2MD_HANTEK_ROTATION_TEST_TRACE)
                 find_program(ETL2MD_XPERF xperf REQUIRED)
+            endif()
+            if(ETL2MD_HANTEK_ROTATION_TEST_TRACE)
+                add_test(NAME integration.hantek_rotation_xperf
+                    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/hantek_rotation_xperf.py"
+                            "$<TARGET_FILE:etl2md>" "${ETL2MD_XPERF}" "${ETL2MD_HANTEK_ROTATION_TEST_TRACE}"
+                )
+                set_tests_properties(integration.hantek_rotation_xperf PROPERTIES TIMEOUT 180)
             endif()
             if(ETL2MD_FILE_TEST_TRACE)
                 add_test(NAME integration.file_xperf
@@ -242,4 +322,12 @@ if(BUILD_TESTING)
     set_tests_properties(cli.version PROPERTIES
         PASS_REGULAR_EXPRESSION "etl2md ${version_pattern}"
     )
+endif()
+
+if(ETL2MD_MINGW_STATIC_RUNTIME)
+    foreach(target IN ITEMS etl2md etl2md_query_test etl2md_symbol_test etl2md_make_etl)
+        if(TARGET ${target})
+            target_link_options(${target} PRIVATE -static)
+        endif()
+    endforeach()
 endif()

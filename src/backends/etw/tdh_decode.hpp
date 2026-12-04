@@ -16,10 +16,11 @@ utf16_payload_text(std::span<const std::byte> payload);
 
 class TdhDecoder {
   public:
-    explicit TdhDecoder(std::size_t budget, SchemaCache cache);
+    TdhDecoder(std::size_t budget, SchemaCache cache, bool reserve_analysis = false);
     ~TdhDecoder();
 
     void decode(_EVENT_RECORD &record, Event &event);
+    [[nodiscard]] bool analysis_budget_exceeded() const;
     [[nodiscard]] PropertyStore take_properties();
 
   private:

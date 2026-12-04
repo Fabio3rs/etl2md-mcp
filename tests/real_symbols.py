@@ -16,6 +16,13 @@ def main(executable, trace, symbols):
                          timeout=45).stdout.decode()
     assert f"| {function} |" in html.unescape(cli), cli
     assert source in cli and "M22125 + 0x12b612" in cli, cli
+    cpu_stack = subprocess.run([executable, "inspect", trace, "--id", "E118150",
+                                "--request-stack", "true", "--symbol-root", symbols],
+                               check=True, capture_output=True, timeout=45).stdout.decode()
+    # The second and third frames are return addresses. llvm-symbolizer at
+    # RVAs 0x97703 and 0x2aca7 confirms the corresponding call sites.
+    assert re.search(r"\| 0x97704 \| WKS::GCHeap::Alloc \| [^|]+gc.cpp:43676 \|", cpu_stack), cpu_stack
+    assert re.search(r"\| 0x2aca8 \| JIT_New \| [^|]+jithelpers.cpp:2324 \|", html.unescape(cpu_stack)), cpu_stack
 
     with tempfile.TemporaryDirectory(prefix="etl2md-real-symbols-") as output:
         with subprocess.Popen([executable, "mcp", "--stdio", "--input-root", trace.parent,
@@ -63,6 +70,12 @@ def main(executable, trace, symbols):
                 assert "Decoded CPU samples: 5496/5496" in described, described
                 assert "Samples linked to a stack: 5290/5496" in described, described
                 assert artifact(tool("inspect", capture=capture, id="E118150")) == cli
+                recovered = request("tools/call", dict(name="inspect", arguments={
+                    "capture": capture, "id": "E118150", "request_stack": True
+                }))
+                assert not recovered["isError"], recovered
+                assert artifact(recovered["content"][0]["text"]) == cpu_stack
+                assert recovered["structuredContent"]["source_frames"] >= 3
                 stack = html.unescape(artifact(tool("inspect", capture=capture, id="S575")))
                 assert f"| 0 | 0x7ffc3920b612 | M22125 | 0x12b612 | {function} |" in stack, stack
                 bounded = tool("inspect", capture=capture, id="S575", max_tokens=350, max_bytes=1400)

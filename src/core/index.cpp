@@ -1,5 +1,7 @@
 #include "etl2md/index.hpp"
+#include "open_capture.hpp"
 
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -7,12 +9,16 @@
 #include <windows.h>
 
 #include <bcrypt.h>
+#else
+#include <openssl/evp.h>
+#endif
 
 #include <algorithm>
 #include <bit>
 #include <concepts>
 #include <cstring>
 #include <fstream>
+#include <memory>
 #include <random>
 #include <stdexcept>
 #include <utility>
@@ -22,6 +28,7 @@ namespace {
 
 namespace fs = std::filesystem;
 constexpr std::size_t block_bytes = 64 * 1024;
+constexpr std::size_t sequential_read_bytes = 1024 * 1024;
 constexpr std::uintmax_t max_archive_bytes = 1280U * 1024U * 1024U;
 constexpr std::uint32_t max_string_bytes = 64 * 1024;
 constexpr std::array magic{'E', 'T', 'L', '2', 'M', 'D', 'I', '1'};
@@ -29,6 +36,9 @@ constexpr std::array scheduler_magic{'E', 'T', 'L', '2', 'M', 'D', 'I', '2'};
 constexpr std::array ready_magic{'E', 'T', 'L', '2', 'M', 'D', 'I', '3'};
 constexpr std::array disk_magic{'E', 'T', 'L', '2', 'M', 'D', 'I', '4'};
 constexpr std::array file_magic{'E', 'T', 'L', '2', 'M', 'D', 'I', '5'};
+constexpr std::array perf_magic{'E', 'T', 'L', '2', 'M', 'D', 'I', '6'};
+constexpr std::array elf_magic{'E', 'T', 'L', '2', 'M', 'D', 'I', '7'};
+constexpr std::array perf_recording_magic{'E', 'T', 'L', '2', 'M', 'D', 'I', '8'};
 using Sha256 = std::array<std::byte, 32>;
 static_assert(std::endian::native == std::endian::little);
 static_assert(sizeof(double) == sizeof(std::uint64_t) &&
@@ -44,6 +54,7 @@ void cancelled(std::stop_token stop) {
     require(!stop.stop_requested(), "CANCELLED: index operation cancelled");
 }
 
+#ifdef _WIN32
 class Hash {
   public:
     Hash() {
@@ -81,27 +92,69 @@ class Hash {
     BCRYPT_ALG_HANDLE algorithm_{};
     BCRYPT_HASH_HANDLE hash_{};
 };
+#else
+class Hash {
+  public:
+    Hash() {
+        require(hash_ &&
+                    EVP_DigestInit_ex(hash_.get(), EVP_sha256(), nullptr) == 1,
+                "INDEX_IO: cannot initialize SHA-256");
+    }
+
+    void add(std::span<std::byte> bytes) {
+        require(EVP_DigestUpdate(hash_.get(), bytes.data(), bytes.size()) == 1,
+                "INDEX_IO: SHA-256 update failed");
+    }
+
+    Sha256 finish() {
+        Sha256 result{};
+        unsigned size = 0;
+        require(
+            EVP_DigestFinal_ex(hash_.get(),
+                               reinterpret_cast<unsigned char *>(result.data()),
+                               &size) == 1 &&
+                size == result.size(),
+            "INDEX_IO: SHA-256 finalization failed");
+        return result;
+    }
+
+  private:
+    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> hash_{
+        EVP_MD_CTX_new(), EVP_MD_CTX_free};
+};
+#endif
 
 Sha256 fingerprint(const fs::path &source, std::stop_token stop) {
-    require(fs::is_regular_file(source), "INPUT_ERROR: expected a source ETL");
+    require(fs::is_regular_file(source),
+            "INPUT_ERROR: expected a source capture");
     std::ifstream file(source, std::ios::binary);
-    require(file.is_open(), "INPUT_ERROR: cannot read source ETL");
-    std::array<std::byte, block_bytes> buffer;
+    require(file.is_open(), "INPUT_ERROR: cannot read source capture");
+    std::array<std::byte, block_bytes> first_block;
+    std::unique_ptr<std::byte[]> sequential_buffer;
+    std::span<std::byte> buffer(first_block);
     Hash hash;
     do {
         cancelled(stop);
         file.read(reinterpret_cast<char *>(buffer.data()), buffer.size());
         if (const auto count = file.gcount(); count != 0) {
-            hash.add(std::span(buffer).first(static_cast<std::size_t>(count)));
+            hash.add(buffer.first(static_cast<std::size_t>(count)));
+        }
+        if (!sequential_buffer && file.good()) {
+            sequential_buffer = std::make_unique_for_overwrite<std::byte[]>(sequential_read_bytes);
+            buffer = {sequential_buffer.get(), sequential_read_bytes};
         }
     } while (file.good());
-    require(file.eof() && !file.bad(), "INPUT_ERROR: source ETL read failed");
+    require(file.eof() && !file.bad(),
+            "INPUT_ERROR: source capture read failed");
     return hash.finish();
 }
 
 class Writer {
   public:
     static constexpr bool reading = false;
+    bool perf{};
+    bool elf_identity{};
+    bool perf_recording{};
     Writer(const fs::path &path, std::stop_token stop)
         : file_(path, std::ios::binary), stop_(stop) {
         require(file_.is_open(), "INDEX_IO: cannot open index staging file");
@@ -129,6 +182,13 @@ class Writer {
         require(!file_.fail(), "INDEX_IO: could not finalize staged index");
     }
 
+    void allocate(std::uint64_t count, std::size_t element_bytes) {
+        require(count <= budget_ / element_bytes,
+                "BUDGET_EXCEEDED: index sections exceed the reader's storage "
+                "budget");
+        budget_ -= static_cast<std::size_t>(count) * element_bytes;
+    }
+
   private:
     void flush() {
         cancelled(stop_);
@@ -151,11 +211,15 @@ class Writer {
     std::array<std::byte, block_bytes> buffer_;
     std::size_t loaded_{};
     std::size_t written_{};
+    std::size_t budget_{default_store_bytes};
 };
 
 class Reader {
   public:
     static constexpr bool reading = true;
+    bool perf{};
+    bool elf_identity{};
+    bool perf_recording{};
     Reader(const fs::path &path, std::stop_token stop)
         : file_(path, std::ios::binary), stop_(stop) {
         require(file_.is_open(), "INDEX_IO: cannot open indexed capture");
@@ -165,6 +229,23 @@ class Reader {
                 size <= max_archive_bytes,
             "INDEX_INVALID: index file size is outside the supported range");
         unread_ = static_cast<std::size_t>(size) - Sha256{}.size();
+        if (unread_ > sequential_read_bytes) {
+            large_buffer_ = std::make_unique_for_overwrite<std::byte[]>(sequential_read_bytes);
+            buffer_ = {large_buffer_.get(), sequential_read_bytes};
+        }
+    }
+
+    template <std::size_t Extent>
+        requires(Extent != std::dynamic_extent)
+    void bytes(std::span<std::byte, Extent> target) {
+        if constexpr (Extent != 0) {
+            if (Extent <= loaded_ - offset_) {
+                std::memcpy(target.data(), buffer_.data() + offset_, Extent);
+                offset_ += Extent;
+                return;
+            }
+            bytes(std::span<std::byte>(target));
+        }
     }
 
     void bytes(std::span<std::byte> target) {
@@ -175,7 +256,7 @@ class Reader {
                 loaded_ = std::min(buffer_.size(), unread_);
                 offset_ = 0;
                 unread_ -= loaded_;
-                auto block = std::span(buffer_).first(loaded_);
+                auto block = buffer_.first(loaded_);
                 require(static_cast<bool>(file_.read(
                             reinterpret_cast<char *>(block.data()),
                             static_cast<std::streamsize>(block.size()))),
@@ -212,7 +293,9 @@ class Reader {
     std::ifstream file_;
     std::stop_token stop_;
     Hash hash_;
-    std::array<std::byte, block_bytes> buffer_;
+    std::array<std::byte, block_bytes> small_buffer_;
+    std::unique_ptr<std::byte[]> large_buffer_;
+    std::span<std::byte> buffer_{small_buffer_};
     std::size_t unread_{};
     std::size_t loaded_{};
     std::size_t offset_{};
@@ -223,7 +306,7 @@ template <typename Archive, typename T>
     requires((std::integral<T> && !std::same_as<T, bool>) ||
              std::same_as<T, double>)
 void field(Archive &archive, T &value) {
-    archive.bytes(std::as_writable_bytes(std::span(&value, 1)));
+    archive.bytes(std::as_writable_bytes(std::span<T, 1>(&value, 1)));
 }
 
 template <typename Archive> void field(Archive &archive, bool &value) {
@@ -241,6 +324,35 @@ void field(Archive &archive, T &value) {
     value = static_cast<T>(tag);
 }
 
+bool valid_utf8(std::string_view text) {
+    while (!text.empty()) {
+        const auto first = static_cast<unsigned char>(text.front());
+        text.remove_prefix(1);
+        if (first < 0x80) {
+            continue;
+        }
+        if (first < 0xc2 || first > 0xf4) {
+            return false;
+        }
+        const auto length = first < 0xe0 ? 1U : first < 0xf0 ? 2U : 3U;
+        if (text.size() < length) {
+            return false;
+        }
+        const auto second = static_cast<unsigned char>(text.front());
+        if ((first == 0xe0 && second < 0xa0) ||
+            (first == 0xed && second >= 0xa0) ||
+            (first == 0xf0 && second < 0x90) ||
+            (first == 0xf4 && second >= 0x90) ||
+            !std::ranges::all_of(text.substr(0, length), [](unsigned char c) {
+                return (c & 0xc0) == 0x80;
+            })) {
+            return false;
+        }
+        text.remove_prefix(length);
+    }
+    return true;
+}
+
 template <typename Archive> void field(Archive &archive, std::string &value) {
     require(value.size() <= max_string_bytes,
             "INDEX_INVALID: string exceeds bounds");
@@ -250,13 +362,14 @@ template <typename Archive> void field(Archive &archive, std::string &value) {
         require(size <= max_string_bytes, "INDEX_INVALID: oversized string");
         archive.allocate(size, 1);
         value.resize(size);
+    } else if (archive.perf) {
+        archive.allocate(size, 1);
     }
     archive.bytes(std::as_writable_bytes(std::span(value)));
     if constexpr (Archive::reading) {
-        require(value.empty() ||
-                    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
-                                        value.data(), static_cast<int>(size),
-                                        nullptr, 0) != 0,
+        // Linux names can contain any non-NUL byte. Preserve the captured
+        // bytes.
+        require(archive.perf || valid_utf8(value),
                 "INDEX_INVALID: malformed UTF-8");
     }
 }
@@ -308,9 +421,24 @@ template <typename Archive> void field(Archive &a, Event &v) {
            v.version, v.opcode, v.level, v.profile_state,
            v.sample.instruction_pointer, v.sample.thread_id, v.first_property,
            v.property_count, v.payload_state, v.lifecycle, v.sample_ticks);
+    if (a.perf) {
+        field(a, v.source_event);
+    }
     require(v.profile_state <= ProfileState::decoded &&
                 v.payload_state <= PayloadState::specialized,
             "INDEX_INVALID: unknown event state");
+}
+
+template <typename Archive> void field(Archive &a, PerfMetric &v) {
+    fields(a, v.type, v.config, v.sample_type, v.name);
+    if (a.perf_recording) {
+        if (!v.recording) {
+            v.recording.emplace();
+        }
+        auto &r = *v.recording;
+        fields(a, r.target, r.config1, r.config2, r.config3, r.scope, r.frequency);
+    }
+    // The snapshot derives sample counts from retained events.
 }
 
 template <typename Archive> void field(Archive &a, LifetimeRecord &v) {
@@ -328,6 +456,16 @@ template <typename Archive> void field(Archive &a, ImageRecord &v) {
                 v.transition >= Transition::start &&
                 v.transition <= Transition::rundown_end,
             "INDEX_INVALID: malformed image range or transition");
+    if (a.elf_identity) {
+        fields(a, v.file_offset, v.build_id);
+        require(v.build_id.size() <= 40 && v.build_id.size() % 2 == 0 &&
+                    std::ranges::all_of(v.build_id,
+                                        [](char c) {
+                                            return (c >= '0' && c <= '9') ||
+                                                   (c >= 'a' && c <= 'f');
+                                        }),
+                "INDEX_INVALID: malformed ELF build ID");
+    }
 }
 
 template <typename Archive, typename T>
@@ -339,6 +477,8 @@ void sequence(Archive &archive, std::vector<T> &items,
     if constexpr (Archive::reading) {
         archive.allocate(count, sizeof(T));
         items.resize(static_cast<std::size_t>(count));
+    } else if (archive.perf) {
+        archive.allocate(count, sizeof(T));
     }
     for (auto &item : items) {
         field(archive, item);
@@ -348,7 +488,7 @@ void sequence(Archive &archive, std::vector<T> &items,
 template <typename Archive> void field(Archive &a, StackWalkRecord &v) {
     fields(a, v.key.ticks, v.key.tid, v.key.cpu, v.pid, v.evidence, v.cache_key,
            v.arrival_ticks, v.kernel);
-    sequence(a, v.frames, 192);
+    sequence(a, v.frames, a.perf ? 256 : 192);
 }
 
 template <typename Archive> void field(Archive &a, StackDefinition &v) {
@@ -383,13 +523,15 @@ void event_sequence(Archive &archive, RecordStore<Event> &events,
     require(count <= limit,
             "BUDGET_EXCEEDED: index event count exceeds storage limit");
     if constexpr (Archive::reading) {
-        constexpr std::size_t event_wire_bytes = 78;
+        const std::size_t event_wire_bytes = archive.perf ? 82 : 78;
         require(count <= archive.remaining() / event_wire_bytes,
                 "INDEX_INVALID: truncated event section");
         if (!disk) {
             archive.allocate(count, sizeof(Event));
         }
         events.resize(static_cast<std::size_t>(count));
+    } else if (archive.perf && !disk) {
+        archive.allocate(count, sizeof(Event));
     }
     for (auto &event : events.view()) {
         field(archive, event);
@@ -399,6 +541,15 @@ void event_sequence(Archive &archive, RecordStore<Event> &events,
 template <typename Archive>
 void capture(Archive &a, CaptureInput &input, unsigned version) {
     auto &m = input.metadata;
+    if (a.perf) {
+        fields(a, m.source, m.clock_origin_ns, m.source_lost_samples,
+               m.source_unsupported_records);
+        require(m.source == CaptureSource::perf,
+                "INDEX_INVALID: unexpected source for a perf index");
+        sequence(a, m.perf_metrics, 256);
+        require(!m.perf_metrics.empty(),
+                "INDEX_INVALID: missing perf metric catalog");
+    }
     fields(a, m.start_filetime, m.duration_ns, m.cpu_count, m.pointer_size,
            m.buffers_read, m.buffers_lost, m.events_lost, m.metadata_records,
            m.lifecycle_budget_exceeded, m.raw_clock_hz, m.stack_walks,
@@ -430,6 +581,9 @@ void capture(Archive &a, CaptureInput &input, unsigned version) {
         }
         field(a, input.scheduler.ready_seen);
         sequence(a, input.scheduler.ready, ready_budget / ready_record_cost);
+        if (a.perf) {
+            field(a, input.scheduler.order_by_time);
+        }
     }
     if (version >= 4) {
         field(a, input.disk.seen);
@@ -458,32 +612,51 @@ void capture(Archive &a, CaptureInput &input, unsigned version) {
     sequence(a, input.properties.names, property_budget / sizeof(std::string));
     sequence(a, input.properties.values, property_budget / sizeof(Property));
     event_sequence(a, input.events,
-                   event_bytes / (sizeof(Event) + sizeof(std::size_t)));
+                   a.perf
+                       ? (default_store_bytes * 3 / 4) / sizeof(Event)
+                       : event_bytes / (sizeof(Event) + sizeof(std::size_t)));
     sequence(a, input.lifecycle,
-             lifecycle_budget / (3 * sizeof(LifetimeRecord) + 64));
+             a.perf ? default_store_bytes / 16 / sizeof(LifetimeRecord)
+                    : lifecycle_budget / (3 * sizeof(LifetimeRecord) + 64));
     sequence(a, input.walks,
-             stack_budget / (3 * sizeof(StackWalkRecord) + 256));
+             a.perf ? default_store_bytes / 8 / sizeof(StackWalkRecord)
+                    : stack_budget / (3 * sizeof(StackWalkRecord) + 256));
     sequence(a, input.definitions,
              stack_budget / (3 * sizeof(StackDefinition) + 256));
     sequence(a, input.images,
-             image_budget / (3 * sizeof(ImageRecord) + sizeof(Module) + 80));
+             a.perf ? default_store_bytes / 16 / sizeof(ImageRecord)
+                    : image_budget / etw_image_record_cost);
 }
 
-void validate(const CaptureInput &input) {
+void validate(const CaptureInput &input, std::stop_token stop) {
+    const bool perf = input.metadata.source == CaptureSource::perf;
+    std::size_t visited = 0;
+    const auto checkpoint = [&] {
+        if (visited++ % 4096 == 0) {
+            cancelled(stop);
+        }
+    };
     std::uint64_t sequence = 0;
     const auto prop_count = input.properties.values.size();
     for (const auto &event : input.events.view()) {
+        checkpoint();
         require(
             event.sequence == ++sequence &&
                 event.first_property <= prop_count &&
                 event.property_count <= prop_count - event.first_property,
             "INDEX_INVALID: event sequence or property reference is invalid");
+        require(event.source_event <= input.metadata.perf_metrics.size() &&
+                    (!perf || event.profile_state != ProfileState::decoded ||
+                     (event.source_event != 0 && event.event_id == 9)),
+                "INDEX_INVALID: perf event reference is invalid");
     }
     for (const auto &property : input.properties.values) {
+        checkpoint();
         require(property.name < input.properties.names.size(),
                 "INDEX_INVALID: property name reference is invalid");
     }
     const auto valid_event = [&](std::uint64_t value) {
+        checkpoint();
         return value != 0 && value <= sequence;
     };
     for (const auto &record : input.lifecycle) {
@@ -505,29 +678,46 @@ void validate(const CaptureInput &input) {
     require(input.scheduler.switches.size() <= input.scheduler.seen &&
                 input.scheduler.seen <= sequence,
             "INDEX_INVALID: scheduler counts are invalid");
-    std::uint64_t previous_switch = 0;
+    const auto ordered = [perf](EventTime previous, EventTime next) {
+        return previous.sequence == 0 ||
+               (perf ? next > previous : next.sequence > previous.sequence);
+    };
+    const auto scheduler_header = [&](const Event &event, unsigned opcode) {
+        if (!perf) {
+            return event.opcode == opcode;
+        }
+        return event.event_id == 9 && event.source_event != 0 &&
+               input.metadata.perf_metrics[event.source_event - 1].type == 2;
+    };
+    require(perf || !input.scheduler.order_by_time,
+            "INDEX_INVALID: unexpected scheduler ordering for ETW");
+    require(
+        !perf || input.scheduler.order_by_time ||
+            (input.scheduler.switches.empty() && input.scheduler.ready.empty()),
+        "INDEX_INVALID: expected temporal ordering for perf scheduler");
+    EventTime previous_switch{};
     for (const auto &record : input.scheduler.switches) {
         require(valid_event(record.time.sequence) &&
-                    record.time.sequence > previous_switch,
+                    ordered(previous_switch, record.time),
                 "INDEX_INVALID: scheduler evidence is invalid");
-        previous_switch = record.time.sequence;
-        const auto &event = input.events.view()[previous_switch - 1];
-        require(event.opcode == 36 && event.time_ns == record.time.ns &&
-                    event.cpu == record.cpu,
+        previous_switch = record.time;
+        const auto &event = input.events.view()[record.time.sequence - 1];
+        require(scheduler_header(event, 36) &&
+                    event.time_ns == record.time.ns && event.cpu == record.cpu,
                 "INDEX_INVALID: scheduler evidence does not match its header");
     }
     require(input.scheduler.ready.size() <= input.scheduler.ready_seen &&
                 input.scheduler.ready_seen <= sequence - input.scheduler.seen,
             "INDEX_INVALID: ReadyThread counts are invalid");
-    std::uint64_t previous_ready = 0;
+    EventTime previous_ready{};
     for (const auto &record : input.scheduler.ready) {
         require(valid_event(record.time.sequence) &&
-                    record.time.sequence > previous_ready,
+                    ordered(previous_ready, record.time),
                 "INDEX_INVALID: ReadyThread evidence is invalid");
-        previous_ready = record.time.sequence;
-        const auto &event = input.events.view()[previous_ready - 1];
+        previous_ready = record.time;
+        const auto &event = input.events.view()[record.time.sequence - 1];
         require(
-            event.opcode == 50 && event.time_ns == record.time.ns,
+            scheduler_header(event, 50) && event.time_ns == record.time.ns,
             "INDEX_INVALID: ReadyThread evidence does not match its header");
     }
     require(input.disk.records.size() <= input.disk.seen &&
@@ -562,7 +752,7 @@ void validate(const CaptureInput &input) {
                 "INDEX_INVALID: file evidence or path reference is invalid");
         previous_file = record.time.sequence;
         const auto &event = input.events.view()[previous_file - 1];
-        retained_requests += record.opcode == 67 || record.opcode == 68;
+        retained_requests += record.is_request();
         require(is_file_record(event) && event.opcode == record.opcode &&
                     event.time_ns == record.time.ns && event.cpu == record.cpu,
                 "INDEX_INVALID: file evidence does not match its header");
@@ -602,30 +792,34 @@ class Stage {
 
 } // namespace
 
-Result<void> index_etl(const fs::path &source, const fs::path &destination,
-                       std::stop_token stop, EventBacking backing) {
+Result<void> index_capture(const fs::path &source, const fs::path &destination,
+                           std::stop_token stop, EventBacking backing) {
     try {
         const auto target = fs::absolute(destination);
         require(!fs::exists(target),
                 "INDEX_EXISTS: destination must be a new file");
         auto checksum = fingerprint(source, stop);
-        auto input = read_etl(source, default_store_bytes, stop,
-                              SchemaCache::reuse, backing);
+        auto input = read_raw_capture(source, backing, stop);
         if (!input) {
             return std::unexpected(std::move(input.error()));
         }
         require(fingerprint(source, stop) == checksum,
-                "INPUT_CHANGED: ETL fingerprint changed during indexing");
+                "INPUT_CHANGED: source fingerprint changed during indexing");
         Stage stage(fs::canonical(target.parent_path()));
         const auto &temporary = stage.file();
         {
             Writer writer(temporary, stop);
-            const unsigned version = input->files.requests != 0              ? 5
+            writer.perf = input->metadata.source == CaptureSource::perf;
+            writer.elf_identity = writer.perf;
+            writer.perf_recording = writer.perf;
+            const unsigned version = writer.perf                           ? 8
+                                     : input->files.requests != 0            ? 5
                                      : input->disk.seen != 0                 ? 4
                                      : input->scheduler.has_ready_evidence() ? 3
                                      : input->scheduler.seen != 0 ? 2
                                                                   : 1;
-            auto header = version == 5   ? file_magic
+            auto header = version == 8   ? perf_recording_magic
+                          : version == 5 ? file_magic
                           : version == 4 ? disk_magic
                           : version == 3 ? ready_magic
                           : version == 2 ? scheduler_magic
@@ -636,10 +830,20 @@ Result<void> index_etl(const fs::path &source, const fs::path &destination,
             writer.finish();
         }
         cancelled(stop);
-        require(
-            MoveFileExW(temporary.c_str(), target.c_str(),
-                        MOVEFILE_WRITE_THROUGH) != 0,
-            "INDEX_IO: could not publish the index without replacing a file");
+#ifdef _WIN32
+        if (MoveFileExW(temporary.c_str(), target.c_str(), MOVEFILE_WRITE_THROUGH) == 0) {
+            const auto error = GetLastError();
+            require(error != ERROR_FILE_EXISTS && error != ERROR_ALREADY_EXISTS,
+                    "INDEX_EXISTS: destination must be a new file");
+            throw std::runtime_error("INDEX_IO: could not publish the index");
+        }
+#else
+        std::error_code error;
+        fs::create_hard_link(temporary, target, error);
+        require(error != std::errc::file_exists,
+                "INDEX_EXISTS: destination must be a new file");
+        require(!error, "INDEX_IO: could not publish the index using a hard link");
+#endif
         return {};
     } catch (const std::exception &error) {
         return std::unexpected(error.what());
@@ -655,25 +859,39 @@ Result<CaptureSnapshot> open_index(const fs::path &path, const fs::path &source,
         Reader reader(path, stop);
         std::array<char, magic.size()> signature{};
         reader.bytes(std::as_writable_bytes(std::span(signature)));
-        const unsigned version = signature == file_magic        ? 5
+        const unsigned version = signature == perf_recording_magic ? 8
+                                 : signature == elf_magic         ? 7
+                                 : signature == perf_magic      ? 6
+                                 : signature == file_magic      ? 5
                                  : signature == disk_magic      ? 4
                                  : signature == ready_magic     ? 3
                                  : signature == scheduler_magic ? 2
                                  : signature == magic           ? 1
                                                                 : 0;
-        require(version != 0, "INDEX_INVALID: unsupported index format");
+        if (version == 0) {
+            constexpr auto prefix_length = magic.size() - 1;
+            require(std::ranges::equal(std::span(signature).first<prefix_length>(),
+                                       std::span(magic).first<prefix_length>()),
+                    "INDEX_INVALID: invalid ETLI signature");
+            throw std::runtime_error(
+                "INDEX_INVALID: unsupported ETLI version; use a compatible reader "
+                "or rebuild with etl2md index SOURCE --out NEW.etli");
+        }
+        reader.perf = version >= 6;
+        reader.elf_identity = version >= 7;
+        reader.perf_recording = version >= 8;
         Sha256 checksum{};
         reader.bytes(checksum);
         if (!source.empty()) {
-            require(
-                fingerprint(source, stop) == checksum,
-                "INDEX_STALE: source ETL does not match the indexed capture");
+            require(fingerprint(source, stop) == checksum,
+                    "INDEX_STALE: source does not match the indexed capture; "
+                    "rebuild with etl2md index SOURCE --out NEW.etli");
         }
         CaptureInput input{};
         input.events = RecordStore<Event>(backing);
         capture(reader, input, version);
         reader.finish();
-        validate(input);
+        validate(input, stop);
         cancelled(stop);
         return CaptureSnapshot(std::move(input), stop);
     } catch (const std::exception &error) {

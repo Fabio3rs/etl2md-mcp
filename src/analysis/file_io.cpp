@@ -40,7 +40,94 @@ struct Pending {
     bool ambiguous{};
 };
 
+struct SyscallEvent {
+    std::size_t family{};
+    FileOperationKind kind{};
+    bool enter{};
+    bool uses_count{};
+};
+
+std::optional<SyscallEvent> syscall(std::string_view name) {
+    constexpr std::string_view enter = "syscalls:sys_enter_";
+    constexpr std::string_view exit = "syscalls:sys_exit_";
+    const bool entry = name.starts_with(enter);
+    if (!entry && !name.starts_with(exit)) {
+        return std::nullopt;
+    }
+    name.remove_prefix(entry ? enter.size() : exit.size());
+    using enum FileOperationKind;
+    constexpr std::array calls{
+        std::tuple{"read", read, true},    std::tuple{"write", write, true},
+        std::tuple{"pread64", read, true}, std::tuple{"pwrite64", write, true},
+        std::tuple{"readv", read, false},  std::tuple{"writev", write, false},
+        std::tuple{"preadv", read, false}, std::tuple{"pwritev", write, false},
+        std::tuple{"preadv2", read, false}, std::tuple{"pwritev2", write, false},
+        std::tuple{"fsync", sync, false},  std::tuple{"fdatasync", sync, false},
+    };
+    for (std::size_t i = 0; i < calls.size(); ++i) {
+        const auto &[label, kind, count] = calls[i];
+        if (name == label) {
+            return SyscallEvent{i, kind, entry, count};
+        }
+    }
+    return std::nullopt;
+}
+
+const PropertyValue *field(const CaptureSnapshot &capture, const Event &event,
+                           std::string_view name) {
+    for (const auto &property : capture.properties(event)) {
+        if (capture.property_name(property) == name) {
+            return &property.value;
+        }
+    }
+    return nullptr;
+}
+
+std::optional<std::int64_t> integer(const PropertyValue *value) {
+    if (value) {
+        if (const auto *number = std::get_if<std::int64_t>(value)) {
+            return *number;
+        }
+        if (const auto *number = std::get_if<std::uint64_t>(value);
+            number && *number <= INT64_MAX) {
+            return static_cast<std::int64_t>(*number);
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<std::uint64_t> request_bytes(const PropertyValue *value) {
+    if (value) {
+        if (const auto *number = std::get_if<std::uint64_t>(value)) {
+            return *number;
+        }
+        if (const auto *number = std::get_if<std::int64_t>(value);
+            number && *number >= 0) {
+            return static_cast<std::uint64_t>(*number);
+        }
+    }
+    return std::nullopt;
+}
+
 } // namespace
+
+bool is_perf_file_entry(const PerfMetric &metric) {
+    const auto call = metric.type == 2 ? syscall(metric.name) : std::nullopt;
+    return call && call->enter;
+}
+
+std::string_view file_operation_name(FileOperationKind kind) {
+    using enum FileOperationKind;
+    switch (kind) {
+    case read:
+        return "read";
+    case write:
+        return "write";
+    case sync:
+        return "sync";
+    }
+    return {};
+}
 
 bool is_file_record(const Event &event) {
     return event.provider == file_provider && event.event_id == 0 &&
@@ -87,6 +174,17 @@ FileRecord decode_file_record(const Event &event,
             static_cast<std::uint32_t>(read_le(payload, size_offset, 4));
         record.tid = static_cast<std::uint32_t>(
             read_le(payload, v2 ? 8 + p : 8 + 3 * p, 4));
+    } else if (opcode == 73) {
+        const auto size = (v2 ? 4 : 3) * p + (v2 ? 0 : 4);
+        if (payload.size() != size) {
+            return record;
+        }
+        const auto object_at = (v2 ? 2 : 1) * p;
+        record.key = read_le(payload, 0, p);
+        record.object = read_le(payload, object_at, p);
+        record.extra = read_le(payload, object_at + p, p);
+        record.tid = static_cast<std::uint32_t>(read_le(payload, v2 ? p : 3 * p, 4));
+        record.value = 1;
     } else if (opcode == 76) {
         const auto size = 2 * p + 4;
         if (payload.size() != size &&
@@ -123,7 +221,7 @@ FileIndex::FileIndex(FileInput input, const LifetimeIndex &identities,
       paths_omitted_(input.paths_omitted) {
     const auto requests =
         std::ranges::count_if(input.records, [](const auto &record) {
-            return record.opcode == 67 || record.opcode == 68;
+            return record.is_request();
         });
     if (requests == 0) {
         return;
@@ -177,7 +275,8 @@ FileIndex::FileIndex(FileInput input, const LifetimeIndex &identities,
                 auto &operation = operations_[first.operation];
                 operation.completed = record.time;
                 operation.status = record.value;
-                if (record.value == 0 && record.extra <= operation.requested) {
+                operation.failed = (record.value & 0x80000000U) != 0;
+                if (operation.has_request && record.value == 0 && record.extra <= operation.requested) {
                     operation.transferred =
                         static_cast<std::uint32_t>(record.extra);
                     operation.has_transfer = true;
@@ -203,15 +302,18 @@ FileIndex::FileIndex(FileInput input, const LifetimeIndex &identities,
             file_keys.erase(record.extra);
         }
         auto operation = std::numeric_limits<std::size_t>::max();
-        if (opcode == 67 || opcode == 68) {
+        if (record.is_request()) {
             if (operations_.size() == room) {
                 correlation_limited_ = true;
             } else {
                 FileOperation row{.started = record.time,
-                                  .requested = record.value,
+                                  .requested = opcode == 73 ? 0 : record.value,
                                   .tid = record.tid,
                                   .cpu = record.cpu,
-                                  .write = opcode == 68};
+                                  .kind = opcode == 73 ? FileOperationKind::sync
+                                        : opcode == 68 ? FileOperationKind::write
+                                                       : FileOperationKind::read,
+                                  .has_request = opcode != 73};
                 if (const auto found = file_keys.find(record.extra);
                     found != file_keys.end() &&
                     found->second.available <= record.time) {
@@ -249,24 +351,174 @@ FileIndex::FileIndex(FileInput input, const LifetimeIndex &identities,
         }
     }
     std::ranges::sort(operations_, {}, &FileOperation::started);
+    build_totals();
+}
+
+FileIndex::FileIndex(const CaptureSnapshot &capture, std::stop_token stop) {
+    constexpr std::uint16_t exit_record = 4, fork_record = 7, sample_record = 9;
+    const auto &metrics = capture.metadata().perf_metrics;
+    std::vector<std::optional<SyscallEvent>> descriptions;
+    descriptions.reserve(metrics.size());
+    for (const auto &metric : metrics) {
+        descriptions.push_back(metric.type == 2 ? syscall(metric.name)
+                                                : std::nullopt);
+    }
+    if (std::ranges::none_of(descriptions, [](const auto &value) {
+            return value.has_value();
+        })) {
+        return;
+    }
+    const auto description = [&](const Event &event) -> const SyscallEvent * {
+        if (event.event_id != sample_record || !event.source_event ||
+            event.source_event > descriptions.size()) {
+            return nullptr;
+        }
+        const auto &item = descriptions[event.source_event - 1];
+        return item ? &*item : nullptr;
+    };
+    std::size_t visited = 0;
+    const auto checkpoint = [&] {
+        if (visited++ % 4096 == 0 && stop.stop_requested()) {
+            throw std::runtime_error(
+                "CANCELLED: syscall correlation cancelled");
+        }
+    };
+    const auto usable = [](const Event &event) {
+        return event.time_ns != unknown_time && event.header_tid != 0 &&
+               event.header_tid != unknown_os_id && event.header_pid != 0 &&
+               event.header_pid != unknown_os_id;
+    };
+    pairing_censored_ =
+        capture.metadata().source_lost_samples != 0 ||
+        std::ranges::any_of(capture.events(), [&](const auto &event) {
+            checkpoint();
+            return description(event) && !usable(event);
+        });
+    struct Active {
+        std::size_t operation;
+        std::size_t family;
+    };
+    std::map<std::pair<std::uint32_t, std::uint32_t>, Active> pending;
+    for (const auto &event : capture.events()) {
+        checkpoint();
+        const auto key = std::pair(event.header_pid, event.header_tid);
+        if (event.event_id == fork_record || event.event_id == exit_record) {
+            pending.erase(key);
+        }
+        const auto *call = description(event);
+        if (!call) {
+            continue;
+        }
+        ++seen_;
+        if (!usable(event)) {
+            ++undecoded_;
+            continue;
+        }
+        const EventTime time{event.time_ns, event.sequence};
+        if (call->enter) {
+            pending.erase(key);
+            if (operations_.size() == operation_limit) {
+                ++omitted_;
+                correlation_limited_ = true;
+                continue;
+            }
+            FileOperation row{.started = time,
+                              .context = capture.context(event),
+                              .tid = event.header_tid,
+                              .pid = event.header_pid,
+                              .source_event = event.source_event,
+                              .cpu = event.cpu,
+                              .kind = call->kind,
+                              .has_request = false,
+                              .status_known = false};
+            if (const auto fd = integer(field(capture, event, "fd"));
+                fd && *fd >= 0 && *fd <= INT32_MAX) {
+                row.descriptor = static_cast<std::int32_t>(*fd);
+            }
+            if (call->uses_count) {
+                if (const auto bytes = request_bytes(field(capture, event, "count"))) {
+                    row.requested = *bytes;
+                    row.has_request = true;
+                }
+            }
+            if (!pairing_censored_) {
+                if (pending.size() < pending_limit) {
+                    pending.emplace(key,
+                                    Active{operations_.size(), call->family});
+                } else {
+                    correlation_limited_ = true;
+                }
+            }
+            operations_.push_back(row);
+            continue;
+        }
+        const auto first = pending.extract(key);
+        if (first.empty() || first.mapped().family != call->family) {
+            ++unmatched_exits_;
+            continue;
+        }
+        auto &row = operations_[first.mapped().operation];
+        if (row.started >= time) {
+            ++unmatched_exits_;
+            continue;
+        }
+        row.completed = time;
+        const auto ret = integer(field(capture, event, "ret"));
+        if (!ret || *ret < -4095) {
+            continue;
+        }
+        row.status_known = true;
+        row.failed = *ret < 0;
+        if (row.failed) {
+            row.status = static_cast<std::uint32_t>(-*ret);
+        } else if (row.kind != FileOperationKind::sync && *ret <= UINT32_MAX &&
+                   (!row.has_request || static_cast<std::uint64_t>(*ret) <= row.requested)) {
+            row.transferred = static_cast<std::uint32_t>(*ret);
+            row.has_transfer = true;
+        }
+    }
+    build_totals();
+}
+
+void FileIndex::build_totals() {
     block_totals_.reserve(operations_.size() / summary_block + 1);
     block_totals_.push_back({});
     FileSummary total;
     for (std::size_t i = 0; i < operations_.size(); ++i) {
-        total.count(operations_[i]);
+        const auto &row = operations_[i];
+        total.count(row);
+        if (row.started.ns != unknown_time && row.completed.ns != unknown_time &&
+            row.completed.ns >= row.started.ns) {
+            known_durations_[static_cast<std::size_t>(row.kind)] = true;
+        }
         if ((i + 1) % summary_block == 0) {
             block_totals_.push_back(total);
         }
     }
 }
 
+void FileRequestTotal::add(std::uint64_t value) {
+    bytes += value;
+    wraps += bytes < value;
+    ++known;
+}
+
+FileRequestTotal FileRequestTotal::since(const FileRequestTotal &earlier) const {
+    return {bytes - earlier.bytes, known - earlier.known,
+            wraps - earlier.wraps - (bytes < earlier.bytes)};
+}
+
 void FileSummary::count(const FileOperation &row) {
     paired += row.completed.ns != unknown_time;
     named += row.path != 0;
-    (row.write ? requested_written : requested_read) += row.requested;
+    failed += row.failed;
+    const bool write = row.kind == FileOperationKind::write;
+    if (row.has_request && row.kind != FileOperationKind::sync) {
+        (write ? requested_written : requested_read).add(row.requested);
+    }
     if (row.has_transfer) {
-        ++(row.write ? known_writes : known_reads);
-        (row.write ? transferred_written : transferred_read) += row.transferred;
+        ++(write ? known_writes : known_reads);
+        (write ? transferred_written : transferred_read) += row.transferred;
     }
 }
 
@@ -277,14 +529,15 @@ FileSummary FileIndex::summarize(std::size_t first, std::size_t last) const {
     if (first_block < last_block) {
         const auto &left = block_totals_[first_block];
         const auto &right = block_totals_[last_block];
-        summary = {right.requested_read - left.requested_read,
-                   right.requested_written - left.requested_written,
+        summary = {right.requested_read.since(left.requested_read),
+                   right.requested_written.since(left.requested_written),
                    right.transferred_read - left.transferred_read,
                    right.transferred_written - left.transferred_written,
                    right.paired - left.paired,
                    right.known_reads - left.known_reads,
                    right.known_writes - left.known_writes,
-                   right.named - left.named};
+                   right.named - left.named,
+                   right.failed - left.failed};
         for (; first < first_block * summary_block; ++first) {
             summary.count(operations_[first]);
         }

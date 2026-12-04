@@ -1,7 +1,9 @@
 #pragma once
 
 #include "etl2md/lifetime.hpp"
+#include "etl2md/record_store.hpp"
 
+#include <optional>
 #include <stop_token>
 
 namespace etl2md {
@@ -42,6 +44,7 @@ struct SchedulerInput {
     std::uint64_t ready_seen{};
     std::vector<ReadyNotice> ready;
     std::size_t ready_budget{16U * 1024U * 1024U};
+    bool order_by_time{};
     [[nodiscard]] bool has_ready_evidence() const;
 };
 
@@ -81,7 +84,7 @@ class SchedulerIndex {
   public:
     SchedulerIndex() = default;
     SchedulerIndex(const SchedulerInput &input, const LifetimeIndex &identities,
-                   std::stop_token stop);
+                   std::stop_token stop, EventBacking backing = EventBacking::memory);
 
     [[nodiscard]] std::span<const ScheduledInterval> intervals() const {
         return intervals_;
@@ -95,6 +98,7 @@ class SchedulerIndex {
     [[nodiscard]] std::size_t gaps() const { return gaps_; }
     [[nodiscard]] std::size_t observed_cpus() const { return observed_cpus_; }
     [[nodiscard]] bool limited() const { return records_ > retained_; }
+    [[nodiscard]] std::optional<std::uint64_t> retained_through(bool needs_wakeups) const;
     [[nodiscard]] std::span<const ReadyInterval> ready_intervals() const {
         return ready_intervals_;
     }
@@ -102,6 +106,9 @@ class SchedulerIndex {
     [[nodiscard]] std::size_t ready_retained() const { return ready_retained_; }
     [[nodiscard]] std::size_t ready_ignored() const { return ready_ignored_; }
     [[nodiscard]] std::size_t ready_censored() const { return ready_censored_; }
+    [[nodiscard]] std::span<const ScheduledInterval> blocked_intervals() const {
+        return blocked_intervals_.view();
+    }
     [[nodiscard]] bool has_ready_evidence() const {
         return ready_records_ != 0 || ready_switch_records_ != 0;
     }
@@ -120,7 +127,9 @@ class SchedulerIndex {
                          const LifetimeIndex &identities, std::stop_token stop);
     std::vector<ScheduledInterval> intervals_;
     std::vector<ReadyInterval> ready_intervals_;
+    RecordStore<ScheduledInterval> blocked_intervals_;
     std::uint64_t longest_interval_ns_{};
+    std::uint64_t last_retained_switch_ns_{}, last_retained_wakeup_ns_{};
     std::uint64_t records_{};
     std::size_t retained_{};
     std::size_t malformed_{};

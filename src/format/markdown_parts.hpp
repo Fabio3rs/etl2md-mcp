@@ -15,6 +15,8 @@ template <typename Number> void append_number(std::string &text, Number value) {
 void append_statistic(std::string &text, double value);
 void append_escaped(std::string &text, std::string_view value);
 void append_identity(std::string &text, char prefix, std::uint64_t id);
+void append_histogram_bounds(std::string &text, std::span<const std::uint64_t> bounds);
+void append_histogram_counts(std::string &text, std::span<const std::uint64_t> counts);
 bool append_filters(std::string &text, const EventFilter &filter);
 
 void format_footer(std::string &text, std::string &cursor, std::size_t matched,

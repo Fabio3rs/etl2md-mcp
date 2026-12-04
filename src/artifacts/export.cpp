@@ -188,15 +188,18 @@ export_events(const CaptureSnapshot &capture, QuerySpec spec,
                                         : spec.all_properties ? "all"
                                                               : "projected";
     const auto &metadata = capture.metadata();
+    const auto loss =
+        metadata.source == CaptureSource::perf
+            ? "perf reported losses=" +
+                  std::to_string(metadata.source_lost_samples)
+            : "ETL events lost=" + std::to_string(metadata.events_lost) +
+                  ", buffers lost=" + std::to_string(metadata.buffers_lost);
     bundle.index =
         "# Event export\nArtifact: " + index_artifact +
         "\nCapture revision: " + std::string(capture.revision()) +
         "\nMatched: " + std::to_string(matched_items) +
         " | Parts: " + std::to_string(part) +
-        "\nCoverage: complete for the selected retained events. ETL events "
-        "lost=" +
-        std::to_string(metadata.events_lost) +
-        ", buffers lost=" + std::to_string(metadata.buffers_lost) +
+        "\nCoverage: complete for the selected retained events. " + loss +
         ".\nScalar properties: " + std::string(properties) +
         ".\n"
         "\n[Manifest](manifest.json) | [First part](events-1.md) | [Last "
@@ -205,17 +208,24 @@ export_events(const CaptureSnapshot &capture, QuerySpec spec,
     if (const auto written = save("INDEX.md", bundle.index); !written) {
         return std::unexpected(written.error());
     }
-    const Json manifest{{"format", 1},
-                        {"capture_revision", capture.revision()},
-                        {"view", "events"},
-                        {"complete", true},
-                        {"filters", describe_event_filters(spec.filter)},
-                        {"properties", properties},
-                        {"fields", spec.fields},
-                        {"events_lost", metadata.events_lost},
-                        {"buffers_lost", metadata.buffers_lost},
-                        {"items", matched_items},
-                        {"parts", std::move(parts)}};
+    Json manifest{{"format", 1},
+                  {"capture_revision", capture.revision()},
+                  {"view", "events"},
+                  {"complete", true},
+                  {"filters", describe_event_filters(spec.filter)},
+                  {"properties", properties},
+                  {"fields", spec.fields},
+                  {"items", matched_items},
+                  {"parts", std::move(parts)}};
+    if (metadata.source == CaptureSource::perf) {
+        manifest["source"] = "perf";
+        manifest["reported_losses"] =
+            std::to_string(metadata.source_lost_samples);
+        manifest["clock_origin_ns"] = std::to_string(metadata.clock_origin_ns);
+    } else {
+        manifest["events_lost"] = metadata.events_lost;
+        manifest["buffers_lost"] = metadata.buffers_lost;
+    }
     if (const auto written = save("manifest.json", manifest.dump(2) + "\n");
         !written) {
         return std::unexpected(written.error());
@@ -261,6 +271,18 @@ Result<std::string> write_report(const CaptureSnapshot &capture,
     };
 
     const auto &metadata = capture.metadata();
+    const auto source_info =
+        metadata.source == CaptureSource::perf
+            ? "\nSource: Linux perf\nTimestamp origin (source ns): " +
+                  std::to_string(metadata.clock_origin_ns) +
+                  "\nPerf reported losses: " +
+                  std::to_string(metadata.source_lost_samples)
+            : "\nTimestamp origin (ETL FILETIME): " +
+                  (metadata.start_filetime == 0
+                       ? "N/A"
+                       : std::to_string(metadata.start_filetime)) +
+                  "\nETL events lost: " + std::to_string(metadata.events_lost) +
+                  " | Buffers lost: " + std::to_string(metadata.buffers_lost);
     std::string index =
         "# Capture report\n\nETL2MD " + std::string(version()) +
         " | Revision " + std::string(capture.revision()) +
@@ -269,13 +291,7 @@ Result<std::string> write_report(const CaptureSnapshot &capture,
         (metadata.duration_ns == unknown_time
              ? "N/A"
              : std::to_string(metadata.duration_ns)) +
-        "\nTimestamp origin (ETL FILETIME): " +
-        (metadata.start_filetime == 0
-             ? "N/A"
-             : std::to_string(metadata.start_filetime)) +
-        "\nETL events lost: " + std::to_string(metadata.events_lost) +
-        " | Buffers lost: " + std::to_string(metadata.buffers_lost) +
-        "\nLocal symbol lookup: " +
+        source_info + "\nLocal symbol lookup: " +
         (capture.symbols() ? "enabled" : "disabled") +
         "\nDecoded CPU samples: " + std::to_string(capture.profile_samples()) +
         " | Samples linked to stacks: " +
@@ -384,6 +400,7 @@ Result<std::string> write_report(const CaptureSnapshot &capture,
     query.min_samples.reset();
     query.metric.reset();
     query.bucket_ns.reset();
+    query.bucket_alignment.reset();
     query.fields.clear();
     for (const auto &section : sections) {
         query.view = section.view;
@@ -392,6 +409,7 @@ Result<std::string> write_report(const CaptureSnapshot &capture,
         } else if (section.view == View::timeline) {
             query.metric = spec.metric;
             query.bucket_ns = spec.bucket_ns;
+            query.bucket_alignment = spec.bucket_alignment;
         }
         const auto label = section.view == View::overview
                                ? "Metadata and coverage"
@@ -404,6 +422,7 @@ Result<std::string> write_report(const CaptureSnapshot &capture,
     }
     query = spec;
     query.view = View::findings;
+    query.bucket_alignment.reset();
     query.fields.clear();
     query.metric.reset();
     std::string findings;

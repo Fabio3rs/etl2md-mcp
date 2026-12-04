@@ -300,9 +300,9 @@ void measure_ready_ranks(const std::filesystem::path &path) {
     const auto full_sort = [](std::span<ReadyObservation> entries) {
         std::ranges::sort(entries);
         const auto count = entries.size();
-        return ReadyRanks{entries[ready_rank(count, 50)].ns,
-                          entries[ready_rank(count, 95)].ns,
-                          entries[ready_rank(count, 99)], entries.back().ns};
+        return ReadyRanks{entries[duration_rank(count, 500)].ns,
+                          entries[duration_rank(count, 950)].ns,
+                          entries[duration_rank(count, 990)], entries.back().ns};
     };
     for (std::size_t pass = 0; pass < samples; ++pass) {
         const auto measure = [&](auto algorithm, double &elapsed) {

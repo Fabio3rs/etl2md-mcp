@@ -11,6 +11,15 @@ class CaptureSnapshot;
 
 enum class DiskOperationKind : std::uint8_t { read, write, flush };
 
+[[nodiscard]] constexpr std::string_view disk_operation_name(DiskOperationKind kind) {
+    switch (kind) {
+    case DiskOperationKind::read: return "read";
+    case DiskOperationKind::write: return "write";
+    case DiskOperationKind::flush: return "flush";
+    }
+    return {};
+}
+
 struct DiskRecord {
     EventTime time{};
     std::uint64_t irp{};
@@ -44,6 +53,11 @@ struct DiskOperation {
     std::uint32_t pid{unknown_os_id};
     std::uint16_t cpu{};
     DiskOperationKind kind{};
+    bool has_transfer{true};
+    std::int32_t completion_error{INT32_MIN};
+    [[nodiscard]] bool has_completion_status() const {
+        return completion_error != INT32_MIN;
+    }
 };
 
 class DiskIndex {
@@ -51,9 +65,13 @@ class DiskIndex {
     DiskIndex() = default;
     DiskIndex(const CaptureSnapshot &capture, const DiskInput &input,
               std::size_t candidates, std::stop_token stop);
+    DiskIndex(const CaptureSnapshot &perf, std::stop_token stop);
     [[nodiscard]] static bool is_candidate(const Event &event);
     [[nodiscard]] std::span<const DiskOperation> operations() const {
         return operations_;
+    }
+    [[nodiscard]] bool has_duration(DiskOperationKind kind) const {
+        return (timed_kinds_ & (1U << static_cast<unsigned>(kind))) != 0;
     }
     [[nodiscard]] std::size_t candidates() const { return candidates_; }
     [[nodiscard]] std::size_t undecoded() const { return undecoded_; }
@@ -65,6 +83,7 @@ class DiskIndex {
     std::size_t candidates_{};
     std::size_t undecoded_{};
     std::size_t omitted_{};
+    unsigned timed_kinds_{};
     bool limited_{};
 };
 
