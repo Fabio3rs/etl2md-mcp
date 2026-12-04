@@ -105,6 +105,13 @@ add_executable(etl2md
     src/cli/main.cpp
     src/cli/options.cpp
     src/mcp/server.cpp
+    src/mcp/artifacts.cpp
+    src/mcp/paths.cpp
+    src/mcp/protocol.cpp
+    src/mcp/request_queue.cpp
+    src/mcp/schema.cpp
+    src/mcp/transport_stdio.cpp
+    src/mcp/validation.cpp
 )
 target_link_libraries(etl2md PRIVATE etl2md_core)
 target_include_directories(etl2md SYSTEM PRIVATE third_party)
